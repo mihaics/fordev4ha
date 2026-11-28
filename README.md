@@ -4,6 +4,7 @@ A Home Assistant integration for Ford electric vehicles. It adds what the car's 
 
 - **An independent range estimate.** It accounts for outside temperature and cabin climate, and recalibrates itself every time you charge to 100 %. This helps with LFP batteries, whose displayed state of charge drifts between full charges.
 - **Reports.** Distance per day, week and month; energy used and charged; consumption; a charging log; charging cost.
+- **A trip log.** Every trip with where it started and ended, its distance, time, energy, cost and battery level, on a map; browse it by day, week, month or year, filter it by place and download it as CSV.
 - **Notifications.** Car left unlocked, door or window open, plug-in reminder, warning lights, charging finished, car data stopped, night activity, and a weekly summary.
 - **A ready-made dashboard** that builds itself from your vehicle's entities.
 
@@ -22,6 +23,7 @@ It builds on the [FordConnect Query](https://github.com/marq24/ha-fordconnect-qu
 - [Setup](#setup)
 - [Options](#options)
 - [Dashboard](#dashboard)
+- [Trip log](#trip-log)
 - [Notifications and events](#notifications-and-events)
 - [How the range model works](#how-the-range-model-works)
 - [Entity reference](#entity-reference)
@@ -146,7 +148,7 @@ The integration ships a dashboard that builds itself from your vehicle's entitie
 2. Under **Community dashboards**, choose **Ford EV**.
 3. Give it a name and an icon, and select **Create**.
 
-There is one view per vehicle, with these sections:
+There is one view per vehicle, followed by its [trip log](#trip-log) view. The vehicle's view has these sections:
 
 - **Now:** battery, range, charging state, charging end time (while charging), locks, doors, windows, ignition, warning lights, odometer, last update.
 - **Location:** map.
@@ -190,6 +192,29 @@ strategy:
 ```
 
 The dashboard is regenerated every time it is opened, so new entities appear on their own. To change it by hand, open the dashboard menu and choose **Take control**. It becomes an ordinary dashboard that you can edit, and it no longer updates by itself.
+
+## Trip log
+
+The **Trips** view of the dashboard lists every trip the integration has seen, newest first, grouped by day:
+
+- **Browse by date.** Choose **Day**, **Week**, **Month**, **Year** or **All**. The arrows go to the previous or next period that has trips, the date field jumps to any date, **Newest** goes back to the latest trip, and selecting a day's heading shows that day. The period's totals are shown above the list: trips, distance, driving time, energy, consumption and cost.
+- **Each trip** shows its start and end time, where it started and ended, distance, duration, energy, consumption, cost and outside temperature. A place is named after the Home Assistant zone it is in (Settings > Areas, labels & zones > Zones); elsewhere it is shown as coordinates.
+- **Select a trip** to see it on the map and open its details: battery level and odometer at the start and end, average speed, the range model's estimate, and links that open the start, the end or a route between them in OpenStreetMap or Google Maps. Selecting a trip on the map selects it in the list.
+- **Filter by place** and **CSV** download the trips shown.
+
+The car reports its position only while it is parked. A trip therefore has a start and an end position, and sometimes a stop on the way when the ignition was off for a moment; the road driven is not known. The map joins these points with a dashed line, and the distance is the odometer's. A route link is computed by the map service.
+
+The map uses [OpenFreeMap](https://openfreemap.org) vector maps: the Liberty style, or Dark with a dark theme. **3D** tilts the map and shows buildings. Another OpenFreeMap style (`liberty`, `bright`, `positron`, `dark`, `fiord`) or a style URL of your own can be set with `map_style` in the card's YAML.
+
+The trip log card can also be added to any dashboard: **Add card > Ford EV trip log**, or in YAML:
+
+```yaml
+type: custom:ford-ev-trip-log-card
+device_id: <Ford EV device id>   # optional with one vehicle
+map_style: positron              # optional
+```
+
+The log keeps the last 10,000 trips. Trips recorded before version 0.6.0 are taken over from the last 50 the integration kept, without positions. Places are not looked up with any outside service.
 
 ## Notifications and events
 
@@ -326,8 +351,9 @@ Entity IDs follow the pattern `<platform>.ev_<entity name>`, for example `sensor
 
 ## Privacy
 
-- No vehicle data leaves your Home Assistant. The integration only reads FordConnect Query's entities and your temperature and weather entities.
-- **Download diagnostics** (on the integration's page) removes the VIN, entity IDs that contain it, and your notification targets.
+- No vehicle data leaves your Home Assistant. The integration only reads FordConnect Query's entities and your temperature and weather entities. The trip log's map loads OpenFreeMap tiles in your browser (no account, no cookies); the links in a trip's details open the position in OpenStreetMap or Google Maps only when you select them.
+- The trip log is stored in Home Assistant's `.storage` folder. Only users who may read the vehicle's FordConnect Query tracker can see it, and it is deleted when the integration entry is removed.
+- **Download diagnostics** (on the integration's page) removes the VIN, entity IDs that contain it, your notification targets and the positions of an open trip; the trip log itself is not included.
 
 ## Troubleshooting
 

@@ -66,10 +66,10 @@ test("findVehicles groups our entities and links FCQ ones", () => {
   assert.equal(v.fcq.soc, "sensor.fcq_car1_soc");
 });
 
-test("one view per vehicle with sections in order", () => {
+test("per vehicle a view with sections in order and a trips view", () => {
   const d = buildDashboard(fakeHass(2), {});
   assert.equal(d.title, "Ford EV");
-  assert.equal(d.views.length, 2);
+  assert.deepEqual(d.views.map((v) => v.title), ["Car 1", "Car 1 trips", "Car 2", "Car 2 trips"]);
   assert.equal(d.views[0].type, "sections");
   assert.deepEqual(headings(d.views[0]), ["Now", "Location", "Driving", "Range estimate", "Charging", "Costs", "Settings"]);
 });
@@ -89,8 +89,14 @@ test("every referenced entity exists", () => {
 
 test("device_id filter", () => {
   const d = buildDashboard(fakeHass(2), { device_id: "dev_ev_2" });
-  assert.equal(d.views.length, 1);
-  assert.equal(d.views[0].title, "Car 2");
+  assert.deepEqual(d.views.map((v) => v.title), ["Car 2", "Trips"]);
+});
+
+test("trips view is a panel with the trip log card of its vehicle", () => {
+  const view = buildDashboard(fakeHass(1), {}).views[1];
+  assert.equal(view.type, "panel");
+  assert.equal(view.path, "car-1-trips");
+  assert.deepEqual(view.cards, [{ type: "custom:ford-ev-trip-log-card", device_id: "dev_ev_1" }]);
 });
 
 test("missing optional entity skips card", () => {

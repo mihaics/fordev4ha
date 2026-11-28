@@ -300,6 +300,16 @@ export function buildView(vehicle) {
   return { title: vehicle.name, path: slug(vehicle.name), type: "sections", max_columns: 4, sections };
 }
 
+// The trip log of one vehicle: a full-width view with the trip log card.
+export function buildTripsView(vehicle, several = false) {
+  return {
+    title: several ? `${vehicle.name} trips` : "Trips",
+    path: `${slug(vehicle.name)}-trips`,
+    type: "panel",
+    cards: [{ type: "custom:ford-ev-trip-log-card", device_id: vehicle.deviceId }],
+  };
+}
+
 export function buildDashboard(hass, config = {}) {
   let vehicles = findVehicles(hass);
   if (config.device_id) vehicles = vehicles.filter((v) => v.deviceId === config.device_id);
@@ -321,7 +331,9 @@ export function buildDashboard(hass, config = {}) {
       ],
     };
   }
-  return { title: "Ford EV", views: vehicles.map((v) => buildView(v)) };
+  const several = vehicles.length > 1;
+  const views = vehicles.flatMap((v) => (v.ours.last_trip ? [buildView(v), buildTripsView(v, several)] : [buildView(v)]));
+  return { title: "Ford EV", views };
 }
 
 if (typeof customElements !== "undefined" && !customElements.get("ll-strategy-dashboard-ford-ev")) {

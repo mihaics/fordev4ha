@@ -14,6 +14,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
@@ -22,7 +23,10 @@ from .const import CONF_DEVICE_ID, CONF_VIN, DOMAIN, VERSION, merged_config
 from .discovery import async_discover_vehicles, async_get_vehicle
 from .engine import FordEvConfigEntry, FordEvEngine, FordEvRuntime
 from .periods import PERIODS
+from .state import STORAGE_VERSION
+from .trip_log import async_remove_trip_log
 from .units import to_km
+from .websocket import async_register_websocket
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.EVENT, Platform.NUMBER, Platform.SENSOR, Platform.SWITCH]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -38,21 +42,35 @@ ATTR_SOLAR_SHARE = "solar_share"
 ATTR_COST = "cost"
 ATTR_PERIOD = "period"
 ATTR_ODOMETER = "odometer"
+FRONTEND_DIR = Path(__file__).parent / "frontend"
 STRATEGY_URL = f"/{DOMAIN}/ford-ev-strategy.js"
-STRATEGY_FILE = Path(__file__).parent / "frontend" / "ford-ev-strategy.js"
+STRATEGY_FILE = FRONTEND_DIR / "ford-ev-strategy.js"
+CARD_URL = f"/{DOMAIN}/ford-ev-trip-log.js"
+CARD_FILE = FRONTEND_DIR / "ford-ev-trip-log.js"
+# The map library, loaded by the trip log card only when it is shown.
+VENDOR_URL = f"/{DOMAIN}/vendor"
+VENDOR_DIR = FRONTEND_DIR / "vendor"
 
 
-def _strategy_digest() -> str:
-    """Short content hash of the strategy file, so browsers fetch a changed file instead of a cached one."""
-    return hashlib.sha256(STRATEGY_FILE.read_bytes()).hexdigest()[:8]
+def _digest(path: Path) -> str:
+    """Short content hash of a file, so browsers fetch a changed file instead of a cached one."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Serve the dashboard strategy and register the integration-wide service."""
-    await hass.http.async_register_static_paths([StaticPathConfig(STRATEGY_URL, str(STRATEGY_FILE), False)])
+    """Serve the dashboard strategy and the trip log card, and register the integration-wide services."""
+    await hass.http.async_register_static_paths(
+        [
+            StaticPathConfig(STRATEGY_URL, str(STRATEGY_FILE), False),
+            StaticPathConfig(CARD_URL, str(CARD_FILE), False),
+            StaticPathConfig(VENDOR_URL, str(VENDOR_DIR), True),
+        ]
+    )
     if "frontend" in hass.config.components:
-        digest = await hass.async_add_executor_job(_strategy_digest)
-        add_extra_js_url(hass, f"{STRATEGY_URL}?v={VERSION}-{digest}")
+        for url, path in ((STRATEGY_URL, STRATEGY_FILE), (CARD_URL, CARD_FILE)):
+            digest = await hass.async_add_executor_job(_digest, path)
+            add_extra_js_url(hass, f"{url}?v={VERSION}-{digest}")
+    async_register_websocket(hass)
 
     def engine_for(call: ServiceCall) -> FordEvEngine:
         loaded = [e for e in hass.config_entries.async_entries(DOMAIN) if e.state is ConfigEntryState.LOADED]
@@ -165,6 +183,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: FordEvConfigEntry) -> bo
     await engine.async_start()
     alerts.async_evaluate()
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: FordEvConfigEntry) -> None:
+    """Delete what was stored for the vehicle, the trip log with its positions included."""
+    await async_remove_trip_log(hass, entry.entry_id)
+    await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_remove()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: FordEvConfigEntry) -> bool:

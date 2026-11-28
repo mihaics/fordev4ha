@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from .const import merged_config
 from .engine import FordEvConfigEntry
 
-TO_REDACT = {"vin", "notify_services", "notify_entities", "dashboard_path", "device_id"}
+TO_REDACT = {"vin", "notify_services", "notify_entities", "dashboard_path", "device_id", "trip_start_pos", "trip_via"}
 REDACTED = "**REDACTED**"
 
 
@@ -32,5 +32,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: FordEvC
         "config": merged_config(entry),
         "vehicle_keys": sorted(engine.vehicle.entities),
         "state": engine.state.to_dict(),
+        # Only the count: the log holds positions.
+        "trip_log": {"trips": len(engine.trip_log.records)},
     }
     return _scrub(async_redact_data(data, TO_REDACT), engine.vehicle.vin)

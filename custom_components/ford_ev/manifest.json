@@ -4,7 +4,7 @@
   "after_dependencies": ["frontend"],
   "codeowners": ["@mihaics"],
   "config_flow": true,
-  "dependencies": ["http"],
+  "dependencies": ["http", "websocket_api"],
   "documentation": "https://github.com/mihaics/fordev4ha",
   "integration_type": "device",
   "iot_class": "calculated",

@@ -106,6 +106,12 @@ class EngineState:
     eff_last_pct: float | None = None
     # The counters at the last weekly summary, with "ts"; the next one reports the difference.
     summary_totals: dict[str, float] | None = None
+    # The open trip, for the trip log: position and car SoC at the start, positions seen since.
+    trip_start_pos: list[float] | None = None
+    trip_start_soc: float | None = None
+    trip_via: list[list[float]] = field(default_factory=list)
+    # End of the last logged trip while a late position may still correct where it ended.
+    log_amend_end: float | None = None
 
     @classmethod
     def new(cls) -> EngineState:
@@ -149,6 +155,8 @@ class EngineState:
         st.last_prices = {str(k): float(v) for k, v in (data.get("last_prices") or {}).items()}
         summary = data.get("summary_totals")
         st.summary_totals = dict(summary) if summary else None
+        st.trip_start_pos = list(data["trip_start_pos"]) if data.get("trip_start_pos") else None
+        st.trip_via = [list(p) for p in data.get("trip_via") or []]
         return st
 
 

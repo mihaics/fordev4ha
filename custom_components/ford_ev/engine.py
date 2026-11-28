@@ -63,6 +63,7 @@ from .range_model import (
     seed_drive_factor,
 )
 from .state import STORAGE_VERSION, ChargingSession, EngineState
+from .trip_log import LATE_POSITION_S, Position, TripLog, build_record, position_of
 from .trips import TRIP_LOG_SIZE, add_to_bin, bin_key, speed_key
 from .units import state_celsius, state_km, state_number, to_celsius, weather_celsius
 
@@ -116,6 +117,7 @@ class FordEvEngine(PricingMixin):
         self.state = EngineState.new()
         self.first_start = False
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self.trip_log = TripLog(hass, entry.entry_id)
         self._key_of = {entity_id: key for key, entity_id in vehicle.entities.items()}
         self._last_valid: dict[str, str] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -148,6 +150,8 @@ class FordEvEngine(PricingMixin):
             self.state = EngineState.new()
         else:
             self.state = EngineState.from_dict(data)
+        # Before anything can add a trip: recovering a trip after a restart does.
+        await self.trip_log.async_load()
         self._loaded = True
 
     async def async_start(self) -> None:
@@ -173,6 +177,8 @@ class FordEvEngine(PricingMixin):
                 self.state.model, cycle_deficit=first_cycle_deficit(self.state.model, self.capacity_kwh)
             )
         self._recover_session()
+        # Trips the log does not have yet (an older version kept only the short list).
+        self.trip_log.seed(self.state.trips)
         self._recover_trip()
 
         self._unsubs.append(
@@ -225,6 +231,7 @@ class FordEvEngine(PricingMixin):
                 timer()
         self._trip_end_timer = self._calibration_timer = None
         await self._store.async_save(self.state.to_dict())
+        await self.trip_log.async_flush()
 
     def save(self) -> None:
         """Save soon."""
@@ -402,6 +409,7 @@ class FordEvEngine(PricingMixin):
                 # first energy is counted, the newest position is where it charges.
                 session.home = new_state.state == "home"
                 self.save()
+            self._on_position(position_of(new_state))
 
     def _on_odometer(self, odometer_km: float) -> None:
         # Roll first, so distance driven before a missed period boundary stays in that period.
@@ -459,6 +467,12 @@ class FordEvEngine(PricingMixin):
                 if st.trips and st.trips[-1]["end_ts"] == last.get("end_ts") and st.trips[-1].get("kwh") is not None:
                     st.trips[-1]["kwh"] += used
                 self._finish_trip_record(last)
+                logged = self.trip_log.find(float(last.get("end_ts") or 0.0))
+                if logged is not None:
+                    logged["kwh"] = round(last["kwh"], 3)
+                    logged["cost"] = round(last["cost"], 4) if last.get("cost") is not None else None
+                    logged["soc_end"] = st.soc.last_soc
+                    self.trip_log.changed()
             return
         st.parked_energy += used
         st.parked_cost += cost
@@ -883,6 +897,8 @@ class FordEvEngine(PricingMixin):
         st = self.state
         # prev is None for the first value after a restart: a trip may have started while stopped.
         if new != "OFF" and (prev == "OFF" or (prev is None and st.model.trip_start_ts is None)):
+            # The car moves again: a later position is no longer where the last logged trip ended.
+            st.log_amend_end = None
             if st.pending_trip_end_ts is not None and st.model.trip_start_ts is not None:
                 # Back on before the trip was closed (a short stop): the same trip goes on.
                 if self._trip_end_timer is not None:
@@ -895,6 +911,9 @@ class FordEvEngine(PricingMixin):
                 )
                 st.trip_energy_start = st.soc.energy_used
                 st.trip_cost_start = st.driving_cost
+                st.trip_start_pos = position_of(self.fcq_state("tracker"))
+                st.trip_start_soc = self.current_soc()
+                st.trip_via = []
             self.save()
         elif new == "OFF" and (
             prev not in (None, "OFF")
@@ -949,6 +968,9 @@ class FordEvEngine(PricingMixin):
         kwh = st.soc.energy_used - energy_start if energy_start is not None else None
         cost = st.driving_cost - cost_start if kwh is not None and cost_start is not None else None
         km = odometer - before.odo_accounted if before.odo_accounted is not None else None
+        start_pos, start_soc, via = st.trip_start_pos, st.trip_start_soc, st.trip_via
+        st.trip_start_pos = st.trip_start_soc = None
+        st.trip_via = []
         if km is None or km < MIN_TRIP_KM:
             if kwh:
                 # Ignition on without driving, for example to warm the cabin.
@@ -1002,6 +1024,27 @@ class FordEvEngine(PricingMixin):
         }
         self._finish_trip_record(record)
         st.last_trip = record
+        self.trip_log.add(
+            build_record(
+                start_ts=start_ts,
+                end_ts=end_ts,
+                km=km,
+                minutes=record["duration_min"],
+                kwh=kwh,
+                cost=cost,
+                speed=record["avg_speed"],
+                temp=record["temperature"],
+                pred=round(predicted, 3),
+                soc_start=start_soc,
+                soc_end=self.current_soc(),
+                odo_start=before.odo_accounted,
+                odo_end=odometer,
+                start_pos=start_pos,
+                via=via,
+                end_pos=position_of(self.fcq_state("tracker")),
+            )
+        )
+        st.log_amend_end = end_ts
         self.emit("report", "trip_finished", {k: v for k, v in record.items() if k not in ("end_ts", "bin", "speed_bin")})
 
     def _finish_trip_record(self, record: dict[str, Any]) -> None:
@@ -1023,6 +1066,29 @@ class FordEvEngine(PricingMixin):
         if cost is not None and self.state.battery_value is not None:
             summary += f", {cost:.2f} {self.hass.config.currency}"
         record["summary"] = summary
+
+    def _on_position(self, pos: Position | None) -> None:
+        """A new position: a stop of the open trip, or a late end of the last logged one."""
+        st = self.state
+        if pos is None:
+            return
+        if st.model.trip_start_ts is not None:
+            # Also while the trip is being closed: the ignition may come back on (a short stop).
+            last = st.trip_via[-1] if st.trip_via else st.trip_start_pos
+            if pos != last:
+                st.trip_via.append(pos)
+                self.save()
+            return
+        if st.log_amend_end is None or self._last_valid.get("ignitionstatus") != "OFF":
+            return
+        if dt_util.utcnow().timestamp() - st.log_amend_end > LATE_POSITION_S:
+            st.log_amend_end = None
+            self.save()
+            return
+        logged = self.trip_log.find(st.log_amend_end)
+        if logged is not None and logged.get("to") != pos:
+            logged["to"] = pos
+            self.trip_log.changed()
 
     def _recover_trip(self) -> None:
         st = self.state
