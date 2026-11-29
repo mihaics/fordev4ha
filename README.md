@@ -61,7 +61,7 @@ It builds on the [FordConnect Query](https://github.com/marq24/ha-fordconnect-qu
 
 1. Go to **Settings > Devices & services > Add integration** and search for **Ford EV**.
 2. **Vehicle:** pick your car from the list of vehicles found in FordConnect Query. If you have several, add the integration once per car.
-3. **Usable battery capacity (kWh):** FordConnect Query does not report it, so enter it yourself. Use the *usable* (net) capacity from your vehicle's documentation or specification sheet, not the gross capacity. It is used for every energy figure and for the range model. If you get it wrong, correct it later under **Configure**, then run the [reset action](#how-the-range-model-works).
+3. **Usable battery capacity (kWh):** FordConnect Query does not report it, so enter it yourself. Use the *usable* (net) capacity from your vehicle's documentation or specification sheet, not the gross capacity. It is used for every energy figure and for the range model. If you get it wrong, correct it later under **Configure**, then run the [reset action](#how-the-range-model-works). The model battery keeps its state of charge at the new capacity.
 4. **Outside temperature sensor** and/or **weather entity:** at least one is required.
    - The sensor is preferred when it has a value.
    - The weather entity is the fallback, and it provides tomorrow's forecast for the "range at 100 % tomorrow" estimate.
@@ -204,7 +204,9 @@ The **Trips** view of the dashboard lists every trip the integration has seen, n
 
 The car reports its position only while it is parked. A trip therefore has a start and an end position, and sometimes a stop on the way when the ignition was off for a moment; the road driven is not known. The map joins these points with a dashed line, and the distance is the odometer's. A route link is computed by the map service.
 
-A trip is closed two minutes after the ignition is switched off. The odometer can report the rest of the distance later: what it adds before the ignition is on again belongs to the trip, which is corrected. The trip's energy is its state-of-charge drop, net of the regeneration during it, also when the car reports the last value up to 30 minutes after the close. A drive that ends with more charge than it started with, downhill, shows negative energy.
+A trip is closed two minutes after the ignition is switched off. The odometer can report the rest of the distance later: what it adds before the ignition is on again belongs to the trip, which is corrected. The trip's energy is its state-of-charge drop, net of the regeneration during it, also when the car reports the last value up to 30 minutes after the close. A drive that ends with more charge than it started with, downhill, shows negative energy; a rise of any size while driving is regeneration, not charging.
+
+A drive while Home Assistant was stopped is logged as a trip of its own when the odometer shows it, with the energy used meanwhile and no start time. If the car was also charged meanwhile, the trip's energy is not known. Distance the odometer adds while nothing was used is the last trip's, reported late.
 
 The map uses [OpenFreeMap](https://openfreemap.org) vector maps: the Liberty style, or Dark with a dark theme. **3D** tilts the map and shows buildings. Another OpenFreeMap style (`liberty`, `bright`, `positron`, `dark`, `fiord`) or a style URL of your own can be set with `map_style` in the card's YAML.
 

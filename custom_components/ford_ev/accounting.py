@@ -25,13 +25,15 @@ class SocAccountingState:
 
 
 def apply_soc_change(
-    st: SocAccountingState, new_soc: float, capacity_kwh: float, plugged: bool, home: bool
+    st: SocAccountingState, new_soc: float, capacity_kwh: float, plugged: bool, home: bool, driving: bool = False
 ) -> SocAccountingState:
     """Turn one SoC change into kWh used or added.
 
     Deltas are taken against the last known SoC, so gaps while the car sleeps are not lost.
     Small rises while unplugged are regeneration: they are credited against the next drop
     instead of being counted as both added and used. A charge in between keeps the credit.
+    While driving every unplugged rise is regeneration, however few readings it spans: a car
+    on the road does not charge.
     """
     if st.last_soc is None:
         return replace(st, last_soc=new_soc)
@@ -39,7 +41,7 @@ def apply_soc_change(
     delta = new_soc - st.last_soc
     kwh_per_point = capacity_kwh / 100
 
-    if delta > 0 and (plugged or delta >= UNPLUGGED_CHARGE_POINTS):
+    if delta > 0 and (plugged or (delta >= UNPLUGGED_CHARGE_POINTS and not driving)):
         added = delta * kwh_per_point
         return replace(st, last_soc=new_soc, energy_added=st.energy_added + added)
     if delta > 0:

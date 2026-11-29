@@ -151,6 +151,9 @@ class EngineState:
     # A drive closed without distance, its energy booked as parked: the odometer may report the
     # distance late. Kept until the next ignition on.
     provisional_trip: dict[str, Any] | None = None
+    # Usable capacity the model battery's kWh are stored at: a changed capacity rescales them.
+    # None in state stored before 0.6.11.
+    model_capacity_kwh: float | None = None
     # End of the last logged trip until the ignition is on again: distance the odometer reports
     # later is that trip's.
     odo_amend_end: float | None = None

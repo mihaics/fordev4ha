@@ -194,6 +194,8 @@ class FordEvEngine(PricingMixin):
             self.state.model = replace(
                 self.state.model, cycle_deficit=first_cycle_deficit(self.state.model, self.capacity_kwh)
             )
+        self._follow_capacity()
+        self._open_downtime_record()
         self._catch_up()
         self._recover_session()
         # Trips the log does not have yet (an older version kept only the short list).
@@ -248,6 +250,72 @@ class FordEvEngine(PricingMixin):
         self.save()
         self.notify_listeners()
         await self.async_refresh_forecast()
+
+    def _open_downtime_record(self) -> None:
+        """Home Assistant was stopped: the car may have been driven meanwhile.
+
+        A record like a drive closed without distance: energy the car reports used just after the
+        start is booked to it as parked, and an odometer that moved makes it a trip of its own, its
+        start unknown. With nothing booked to it and no charge, the odometer that moved is the last
+        trip's, reported late. A record from an earlier restart is kept, with its window renewed.
+        """
+        st = self.state
+        if self.first_start or st.model.trip_start_ts is not None or st.pending_trip_end_ts is not None:
+            return
+        if self._last_valid.get("ignitionstatus") not in (None, "OFF") or st.model.odo_accounted is None:
+            return
+        now_ts = dt_util.utcnow().timestamp()
+        record = st.provisional_trip
+        if record is not None:
+            if record.get("downtime"):
+                record["end_ts"] = now_ts
+            # A drive closed without distance keeps its own record.
+            return
+        records = self.trip_log.records
+        st.provisional_trip = {
+            "downtime": True,
+            "booked": False,
+            "charged": False,
+            "start_ts": None,
+            "start_temp": None,
+            "end_ts": now_ts,
+            "end_temp": self.current_temp_c(),
+            "odo": st.model.odo_accounted,
+            "kwh": None,
+            "cost": None,
+            "late_kwh": 0.0,
+            "late_cost": 0.0,
+            "start_pos": records[-1].get("to") if records else None,
+            "start_soc": st.soc.last_soc,
+            "via": [],
+            "end_pos": None,
+            "end_soc": None,
+            "setpoint": st.settings.climate_setpoint,
+            "climate_on": st.settings.climate_on,
+        }
+
+    def _follow_capacity(self) -> None:
+        """Keep the model battery within a usable capacity that was changed in the options.
+
+        Its kWh were stored at the capacity then: they are rescaled, so the model's state of charge
+        stays and the remaining range never exceeds the range at 100 %. State stored before 0.6.11
+        does not say which capacity it was stored at: the model battery is only kept within it.
+        """
+        st = self.state
+        capacity = self.capacity_kwh
+        model, stored = st.model, st.model_capacity_kwh
+        if stored and stored > 0 and abs(stored - capacity) > 1e-9:
+            share = capacity / stored
+            model = replace(
+                model,
+                model_energy=None if model.model_energy is None else model.model_energy * share,
+                cycle_deficit=None if model.cycle_deficit is None else model.cycle_deficit * share,
+            )
+            st.regen_kwh *= share
+        if model.model_energy is not None:
+            model = replace(model, model_energy=min(max(model.model_energy, -capacity), capacity))
+        st.model = model
+        st.model_capacity_kwh = capacity
 
     def _catch_up(self) -> None:
         """Count what the car reported while Home Assistant was stopped, before a session is closed.
@@ -550,10 +618,14 @@ class FordEvEngine(PricingMixin):
         self._roll()
         self._ensure_cost_seed()
         before = self.state.soc
-        self.state.soc = apply_soc_change(before, soc, self.capacity_kwh, self.is_plugged(), self.is_home())
+        self.state.soc = apply_soc_change(
+            before, soc, self.capacity_kwh, self.is_plugged(), self.is_home(), driving=self._driving()
+        )
         # The first state of charge ever: nothing was used yet, the battery is valued as it is now.
         self._ensure_cost_seed()
         after = self.state.soc
+        if after.energy_added > before.energy_added:
+            self._downtime_charged()
         used = after.energy_used - before.energy_used
         if used > 0:
             self._on_energy_used(used, before)
@@ -572,6 +644,20 @@ class FordEvEngine(PricingMixin):
             self._calibration_timer()
             self._calibration_timer = None
         self.save()
+
+    def _driving(self) -> bool:
+        """The car is on the road: a trip is open or the ignition is on, and it reports no charging.
+
+        In one update the car reports the charger before the plug status: a charge starting in the
+        same update as the state of charge, or still closing a trip, counts as charging.
+        """
+        st = self.state
+        if st.model.trip_start_ts is None and self._last_valid.get("ignitionstatus") in (None, "OFF"):
+            return False
+        if self._last_valid.get("elvehcharging") in ("IN_PROGRESS", "CHARGING"):
+            return False
+        now_ts = dt_util.utcnow().timestamp()
+        return st.charger_last_ts is None or now_ts - st.charger_last_ts > SAME_UPDATE_S
 
     def _on_energy_used(self, used: float, before: SocAccountingState) -> None:
         """Price energy taken out of the battery, and decide whether it was driving or parked."""
@@ -597,7 +683,10 @@ class FordEvEngine(PricingMixin):
                 st.trip_extra_kwh += used
                 st.trip_extra_cost += cost
             return
-        if self._last_valid.get("ignitionstatus") != "OFF":
+        ignition = self._last_valid.get("ignitionstatus")
+        downtime = st.provisional_trip is not None and st.provisional_trip.get("downtime")
+        # The car reports after a restart before its ignition is known: the restart's record takes it.
+        if ignition != "OFF" and not (ignition is None and downtime):
             return
         target = self._late_target()
         if target is not None and target[0] == "provisional":
@@ -608,6 +697,7 @@ class FordEvEngine(PricingMixin):
             self._take_parked(used)
             provisional["late_kwh"] += used
             provisional["late_cost"] += cost
+            provisional["booked"] = True
             return
         if target is not None:
             self._amend_trip_energy(target[1], used, cost)
@@ -627,6 +717,9 @@ class FordEvEngine(PricingMixin):
             and now_ts - provisional["end_ts"] <= TRIP_LATE_ENERGY_S
             and (not last or provisional["end_ts"] > float(last.get("end_ts") or 0.0))
         ):
+            if provisional.get("downtime") and last and now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S:
+                # A restart just after a trip: what the car reports now is still that trip's.
+                return "trip", last
             return "provisional", provisional
         if last and now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S:
             return "trip", last
@@ -678,6 +771,9 @@ class FordEvEngine(PricingMixin):
         if self._last_valid.get("ignitionstatus") != "OFF" or st.pending_trip_end_ts is not None:
             return
         target = self._late_target()
+        if target is not None and target[0] == "provisional" and target[1].get("downtime"):
+            # A rise just after a restart: the car was driven (downhill) or charged meanwhile.
+            target[1]["booked"] = True
         if target is None or target[0] != "trip" or target[1].get("kwh") is None:
             return
         last = target[1]
@@ -714,17 +810,32 @@ class FordEvEngine(PricingMixin):
         p = st.provisional_trip
         if p is None or st.model.trip_start_ts is not None or st.pending_trip_end_ts is not None:
             return
-        if p.get("odo") is None or odometer - p["odo"] < MIN_TRIP_KM:
+        if p.get("odo") is None:
+            return
+        downtime = bool(p.get("downtime"))
+        if downtime and not p.get("booked") and not p.get("charged"):
+            if odometer - p["odo"] >= ODO_AMEND_MIN_KM:
+                # Nothing used while Home Assistant was stopped: the last trip's distance, reported late.
+                st.provisional_trip = None
+                self._amend_trip_distance(odometer)
+            return
+        if odometer - p["odo"] < MIN_TRIP_KM:
             return
         st.provisional_trip = None
-        # Its energy was booked as parked (and idle, for what was known at the close).
-        if p.get("kwh"):
-            st.idle_energy -= p["kwh"]
-            self._unpark(p["kwh"], p.get("cost") or 0.0)
-        if p["late_kwh"]:
-            self._unpark(p["late_kwh"], p["late_cost"])
-        kwh = None if p.get("kwh") is None and not p["late_kwh"] else (p.get("kwh") or 0.0) + p["late_kwh"]
-        cost = None if p.get("cost") is None and not p["late_kwh"] else (p.get("cost") or 0.0) + p["late_cost"]
+        if downtime and p.get("charged"):
+            # Driven and charged while stopped: the drive's energy is not known; what was booked stays parked.
+            kwh = cost = None
+        else:
+            # Its energy was booked as parked (and idle, for what was known at the close).
+            if p.get("kwh"):
+                st.idle_energy -= p["kwh"]
+                self._unpark(p["kwh"], p.get("cost") or 0.0)
+            if p["late_kwh"]:
+                self._unpark(p["late_kwh"], p["late_cost"])
+            kwh = None if p.get("kwh") is None and not p["late_kwh"] else (p.get("kwh") or 0.0) + p["late_kwh"]
+            cost = None if p.get("cost") is None and not p["late_kwh"] else (p.get("cost") or 0.0) + p["late_cost"]
+        end_soc = p["end_soc"] if p.get("end_soc") is not None else self.current_soc()
+        end_pos = p["end_pos"] if p.get("end_pos") is not None else position_of(self.fcq_state("tracker"))
         before = replace(st.model, trip_start_ts=p["start_ts"], trip_start_temp=p["start_temp"])
         st.model = account_trip(
             before,
@@ -740,7 +851,7 @@ class FordEvEngine(PricingMixin):
             self.capacity_kwh,
         )
         self._log_trip(before, p["odo"], odometer, p["end_ts"], p["end_temp"], kwh, cost,
-                       p["start_pos"], p["start_soc"], p["via"], p["end_soc"], p["end_pos"])
+                       p["start_pos"], p["start_soc"], p["via"], end_soc, end_pos)
         self.notify_listeners()
 
     def _amend_trip_distance(self, odometer: float) -> None:
@@ -808,6 +919,12 @@ class FordEvEngine(PricingMixin):
             logged["pred"] = round((logged.get("pred") or 0.0) + predicted, 3)
             self.trip_log.changed()
         self.notify_listeners()
+
+    def _downtime_charged(self) -> None:
+        """A charge while the restart's record is open: energy used meanwhile is not known."""
+        record = self.state.provisional_trip
+        if record is not None and record.get("downtime"):
+            record["charged"] = True
 
     def _unpark(self, kwh: float, cost: float) -> None:
         """Take energy booked as parked back out: it was a drive's."""
@@ -881,6 +998,8 @@ class FordEvEngine(PricingMixin):
                 "dc_kwh": increment if dc else 0.0,
             }
         changed = reading != st.charger_last_reading
+        if changed and st.charger_last_reading is not None:
+            self._downtime_charged()
         if changed:
             # The energy of the next step builds up from this change on.
             st.charger_last_ts = now_ts
