@@ -97,14 +97,17 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             raise ServiceValidationError("The charge date is in the future")
         home = call.data[ATTR_LOCATION] == "home"
         charging_type = call.data.get(ATTR_CHARGING_TYPE, "ac" if home else "dc")
-        engine.add_past_charge(
-            when,
-            call.data[ATTR_ENERGY_KWH],
-            home=home,
-            dc=charging_type == "dc",
-            solar_share=call.data.get(ATTR_SOLAR_SHARE, 0.0) if home else 0.0,
-            cost=call.data.get(ATTR_COST),
-        )
+        try:
+            engine.add_past_charge(
+                when,
+                call.data[ATTR_ENERGY_KWH],
+                home=home,
+                dc=charging_type == "dc",
+                solar_share=call.data.get(ATTR_SOLAR_SHARE, 0.0) if home else 0.0,
+                cost=call.data.get(ATTR_COST),
+            )
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
 
     async def set_period_odometer(call: ServiceCall) -> None:
         engine = engine_for(call)
@@ -133,7 +136,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Required(ATTR_LOCATION): vol.In(["home", "public"]),
                 vol.Optional(ATTR_CHARGING_TYPE): vol.In(["ac", "dc"]),
                 vol.Optional(ATTR_SOLAR_SHARE): vol.All(vol.Coerce(float), vol.Range(min=0, max=1)),
-                vol.Optional(ATTR_COST): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                vol.Optional(ATTR_COST): vol.All(vol.Coerce(float), vol.Range(min=-10000, max=10000)),
             }
         ),
     )

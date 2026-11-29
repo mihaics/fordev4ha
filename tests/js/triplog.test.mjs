@@ -100,6 +100,11 @@ test("days newest first, trips newest first", () => {
   assert.equal(groups[0].totals.km, 12);
 });
 
+test("a trip across midnight is under the day it ended, the day it is fetched for", () => {
+  const groups = groupByDay([trip(ts(2026, 11, 23, 23, 50), 20, 15)]);
+  assert.deepEqual(groups.map((g) => g.key), ["2026-11-24"]);
+});
+
 test("csv has a header and one row per trip, oldest first, quoting fields", () => {
   const csv = toCsv([trip(ts(2026, 11, 28, 18), 10, 7, { from: HOME, to: ELSEWHERE }), trip(ts(2026, 11, 28, 8), 10, 5, { from: null, to: OFFICE })], ZONES);
   const lines = csv.trim().split("\n");

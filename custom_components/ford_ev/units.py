@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from homeassistant.const import (
     ATTR_UNIT_OF_MEASUREMENT,
     STATE_UNAVAILABLE,
@@ -19,9 +21,11 @@ def _number(value: object) -> float | None:
     if value in _INVALID:
         return None
     try:
-        return float(value)  # type: ignore[arg-type]
+        number = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+    # "nan" and "inf" parse, but are no reading.
+    return number if math.isfinite(number) else None
 
 
 def state_number(state: State | None) -> float | None:

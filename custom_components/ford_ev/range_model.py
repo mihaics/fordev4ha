@@ -120,7 +120,7 @@ class CalibrationResult:
     used_kwh: float
     parked_kwh: float
     predicted_kwh: float
-    error_pct: float
+    error_pct: float | None
     a: float
     b: float
     capacity_estimate_kwh: float | None
@@ -250,7 +250,8 @@ def calibrate(
     pred = st.a * x1 + st.b * x2
     ratio = y / pred if pred > 0 else 0.0
     valid = x1 + x2 >= MIN_CYCLE_MODEL_KWH and RATIO_BOUNDS[0] <= ratio <= RATIO_BOUNDS[1]
-    error_pct = _clamp((pred - y) / y * 100, (-100.0, 100.0)) if y > 0 else 0.0
+    # Model against measured driving energy; not defined when none was measured.
+    error_pct = (pred - y) / y * 100 if y > 0 else None
 
     updates: dict[str, Any] = {}
     a, b = st.a, st.b

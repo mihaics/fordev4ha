@@ -46,10 +46,8 @@ class PricingMixin:
     config: dict[str, Any]
     state: EngineState
     capacity_kwh: float
-    _solar_start_ts: float | None
     _solar_last_ts: float
     _solar_kw: float
-    _solar_kwh: float
 
     def _configured_price(self, entity_key: str, fixed_key: str) -> float | None:
         entity_id = self.config.get(entity_key)
@@ -77,6 +75,14 @@ class PricingMixin:
         The price entity, else its last known value, else the fixed price, else None.
         """
         return self._configured_price(CONF_PRICE_ENTITY, CONF_PRICE_FIXED)
+
+    def price_waiting(self) -> bool:
+        """A home price is configured but has had no value yet."""
+        return self.price() is None and self._has_price(CONF_PRICE_ENTITY, CONF_PRICE_FIXED)
+
+    def public_price_waiting(self) -> bool:
+        """A public price is configured but has had no value yet."""
+        return self.public_price() is None and self._has_price(CONF_PUBLIC_PRICE_ENTITY, CONF_PUBLIC_PRICE_FIXED)
 
     def public_price(self) -> float | None:
         """Price per kWh away from home: the public price entity, else the fixed one, else None."""
@@ -170,14 +176,14 @@ class PricingMixin:
         return max(kw - max(house, 0.0), 0.0)
 
     def _solar_reset(self, now_ts: float) -> None:
-        self._solar_start_ts = self._solar_last_ts = now_ts
-        self._solar_kwh = 0.0
+        self.state.solar_start_ts = self._solar_last_ts = now_ts
+        self.state.solar_kwh = 0.0
         self._solar_kw = self.solar_surplus_kw() or 0.0
 
     def _solar_flush(self, now_ts: float) -> None:
-        if self._solar_start_ts is None:
+        if self.state.solar_start_ts is None:
             return
-        self._solar_kwh += self._solar_kw * max(now_ts - self._solar_last_ts, 0.0) / 3600
+        self.state.solar_kwh += self._solar_kw * max(now_ts - self._solar_last_ts, 0.0) / 3600
         self._solar_last_ts = now_ts
 
     @callback
@@ -194,8 +200,8 @@ class PricingMixin:
         if since is None or now_ts <= since or not self.config.get(CONF_SOLAR_POWER_ENTITY):
             return 0.0
         elapsed = now_ts - since
-        if self._solar_start_ts is None or abs(self._solar_start_ts - since) > 1.0:
+        if self.state.solar_start_ts is None or abs(self.state.solar_start_ts - since) > 1.0:
             # Not followed over the whole step (a restart): the power now, for the step.
             return (self.solar_surplus_kw() or 0.0) * min(elapsed, SOLAR_WINDOW_MAX_S) / 3600
         self._solar_flush(now_ts)
-        return self._solar_kwh * (min(1.0, SOLAR_WINDOW_MAX_S / elapsed) if capped else 1.0)
+        return self.state.solar_kwh * (min(1.0, SOLAR_WINDOW_MAX_S / elapsed) if capped else 1.0)

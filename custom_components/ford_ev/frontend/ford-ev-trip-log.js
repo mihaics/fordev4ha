@@ -196,7 +196,8 @@ export function totals(trips) {
 export function groupByDay(trips) {
   const days = new Map();
   for (const trip of trips) {
-    const key = dayKey(new Date((trip.start ?? trip.end) * 1000));
+    // The day it ended: the time trips are fetched by, and the one every trip has.
+    const key = dayKey(new Date(trip.end * 1000));
     if (!days.has(key)) days.set(key, []);
     days.get(key).push(trip);
   }

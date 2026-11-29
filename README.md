@@ -120,7 +120,7 @@ The result is an estimate: the car reports energy in 0.5 kWh steps, and a foreca
 
 ### Adding past charges
 
-The **Add a past charge** action (`ford_ev.add_charge`) counts a charge the integration did not see, for example before it was installed. It takes the date, the energy as the car or its app reports it, home or public, and optionally the charging type, the solar share and the amount actually paid. The charge goes into the lifetime totals and into the week, month and year it belongs to; periods that started later do not change. The range model and the cost of driving are not affected. To price a charge that is already counted, for example a public charge from its invoice, use energy 0 and the cost.
+The **Add a past charge** action (`ford_ev.add_charge`) counts a charge the integration did not see, for example before it was installed. It takes the date, the energy as the car or its app reports it, home or public, and optionally the charging type, the solar share and the amount actually paid. The charge goes into the lifetime totals and into the week, month and year it belongs to; periods that started later do not change. The range model and the cost of driving are not affected. To correct the cost of a charge that is already counted, for example a public charge from its invoice, use energy 0 and the difference between the invoice and the cost booked for it (shown with the charging session), negative when the invoice is lower.
 
 ### Distance before installation
 
@@ -195,7 +195,7 @@ The dashboard is regenerated every time it is opened, so new entities appear on 
 
 ## Trip log
 
-The **Trips** view of the dashboard lists every trip the integration has seen, newest first, grouped by day:
+The **Trips** view of the dashboard lists every trip the integration has seen, newest first, grouped by the day it ended (a trip across midnight belongs to the next day):
 
 - **Browse by date.** Choose **Day**, **Week**, **Month**, **Year** or **All**. The arrows go to the previous or next period that has trips, the date field jumps to any date, **Newest** goes back to the latest trip, and selecting a day's heading shows that day. The period's totals are shown above the list: trips, distance, driving time, energy, consumption and cost.
 - **Each trip** shows its start and end time, where it started and ended, distance, duration, energy, consumption, cost and outside temperature. A place is named after the Home Assistant zone it is in (Settings > Areas, labels & zones > Zones); elsewhere it is shown as coordinates.

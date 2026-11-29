@@ -73,12 +73,22 @@ class EngineState:
     # before 0.6.1 until the solar energy charged so far is valued.
     solar_savings: float | None = 0.0
     charger_last_ts: float | None = None
+    # Solar surplus added up since solar_start_ts (the charger counter's last change, or a
+    # session start), kept across a restart; the time Home Assistant was stopped counts nothing.
+    solar_start_ts: float | None = None
+    solar_kwh: float = 0.0
     # cost is the total; it always equals cost_home + cost_public.
     cost: float = 0.0
     cost_home: float = 0.0
     cost_public: float = 0.0
+    # Charged while a configured price had no value yet, priced when it has one: home_billed and
+    # home_solar (kWh at the meter, solar part of it), public_billed.
+    unpriced: dict[str, float] = field(default_factory=dict)
     session: ChargingSession | None = None
     pending_session_end: dict[str, Any] | None = None
+    # Estimated energy of the last closed session that the counter has not reported yet: a later
+    # rise of the counter outside a session is set against it first.
+    late_estimate: float = 0.0
     last_session: dict[str, Any] | None = None
     periods: PeriodState = field(default_factory=PeriodState)
     model: RangeModelState = field(default_factory=RangeModelState)
@@ -181,6 +191,7 @@ class EngineState:
         st.trips_no_temp = {str(k): float(v) for k, v in no_temp.items()} if isinstance(no_temp, dict) else None
         st.speed_bins = {str(k): dict(v) for k, v in (data.get("speed_bins") or {}).items()}
         st.trips = [dict(t) for t in data.get("trips") or []]
+        st.unpriced = {str(k): float(v) for k, v in (data.get("unpriced") or {}).items()}
         if "capacity_estimate" not in data:
             st.capacity_estimate = (st.model.last_result or {}).get("capacity_estimate_kwh")
         st.capacity_estimates = [float(v) for v in data.get("capacity_estimates") or []]

@@ -151,11 +151,11 @@ def _model_soc(engine: FordEvEngine) -> float | None:
 
 
 def _model_soc_attrs(engine: FordEvEngine) -> dict[str, Any]:
-    energy = engine.state.model.model_energy
-    car = state_number(engine.fcq_state("soc"))
-    if energy is None or car is None:
+    # Between the two values shown: the model's is kept within 0-100 %.
+    model, car = _model_soc(engine), state_number(engine.fcq_state("soc"))
+    if model is None or car is None:
         return {"difference_vs_car": None}
-    return {"difference_vs_car": round(energy / engine.capacity_kwh * 100 - car, 1)}
+    return {"difference_vs_car": round(model - car, 1)}
 
 
 def _model_range(engine: FordEvEngine) -> float | None:

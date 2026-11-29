@@ -463,7 +463,7 @@
         },
         "cost": {
           "name": "Cost",
-          "description": "The amount actually paid, for example from an invoice. Replaces the calculated cost."
+          "description": "The amount actually paid, for example from an invoice. Replaces the calculated cost. For a charge that is already counted, with energy 0: the invoice minus the cost booked for it, negative when the invoice is lower."
         }
       }
     },
