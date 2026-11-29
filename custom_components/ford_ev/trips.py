@@ -48,12 +48,13 @@ def bin_rows(bins: Bins) -> list[dict[str, Any]]:
     return rows
 
 
-def measured_consumption(bins: Bins) -> float | None:
-    """kWh/100 km over all bands."""
-    km = sum(band.get("km", 0.0) for band in bins.values())
+def measured_consumption(bins: Bins, unbanded: list[dict[str, Any]] | None = None) -> float | None:
+    """kWh/100 km over all bands and the trips with energy that are in none (no temperature)."""
+    groups = [*bins.values(), *(unbanded or [])]
+    km = sum(group.get("km") or 0.0 for group in groups)
     if km < MIN_TOTAL_KM:
         return None
-    return sum(band.get("kwh", 0.0) for band in bins.values()) / km * 100
+    return sum(group.get("kwh") or 0.0 for group in groups) / km * 100
 
 
 SPEED_BANDS = (0, 30, 60, 90)
@@ -84,20 +85,17 @@ def speed_rows(bins: Bins) -> list[dict[str, Any]]:
     return rows
 
 
-def trip_statistics(trips: list[dict[str, Any]], now_ts: float) -> dict[str, Any]:
-    """Figures over the logged trips (the last TRIP_LOG_SIZE)."""
+def trip_statistics(trips: list[dict[str, Any]]) -> dict[str, Any]:
+    """Figures over the last trips (the last TRIP_LOG_SIZE)."""
     if not trips:
         return {"trips": 0}
     kms = [t["km"] for t in trips]
     total = sum(kms)
-    week = [t for t in trips if now_ts - t["end_ts"] <= WEEK_S]
     rated = [t["kwh"] / t["km"] * 100 for t in trips if t["km"] >= SHORT_TRIP_KM and t.get("kwh") is not None]
-    long = [t for t in trips if t["km"] >= MIN_MODEL_ERROR_KM and t.get("kwh") and t.get("pred") is not None]
+    long = [t for t in trips if t["km"] >= MIN_MODEL_ERROR_KM and t.get("kwh") is not None and t.get("pred") is not None]
     measured = sum(t["kwh"] for t in long)
     return {
         "trips": len(trips),
-        "trips_7d": len(week),
-        "km_7d": round(sum(t["km"] for t in week), 1),
         "mean_km": round(total / len(trips), 1),
         "median_km": round(statistics.median(kms), 1),
         "longest_km": round(max(kms), 1),

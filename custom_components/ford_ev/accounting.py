@@ -115,10 +115,10 @@ def consume_value(value: float, energy_before_kwh: float, used_kwh: float) -> tu
 def seed_price(cost: float, charger_kwh: float, scenario_prices: list[float], home_price: float | None) -> float:
     """Price per kWh of the energy in the battery when cost tracking starts.
 
-    The average paid so far, kept between the lowest and highest configured price; without
-    enough charging history, the home price; else 0.
+    The average paid so far, also when it is zero or negative, kept between the lowest and
+    highest configured price; without enough charging history, the home price; else 0.
     """
-    if charger_kwh >= SEED_MIN_KWH and cost > 0:
+    if charger_kwh >= SEED_MIN_KWH:
         price = cost / charger_kwh
         if scenario_prices:
             price = min(max(price, min(scenario_prices)), max(scenario_prices))

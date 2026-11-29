@@ -33,7 +33,7 @@ from .engine import FordEvConfigEntry, FordEvEngine
 from .entity import FordEvEntity
 from .const import CONF_FUEL_CO2, CONF_GRID_CO2, CONF_SOLAR_POWER_ENTITY
 from .periods import LIFETIME, period_value
-from .trips import BIN_WIDTH_C, bin_rows, measured_consumption, speed_rows, trip_statistics
+from .trips import BIN_WIDTH_C, WEEK_S, bin_rows, measured_consumption, speed_rows, trip_statistics
 from .range_model import BY_TEMPERATURE, climate_kw, drive_kwh, model_soc, predicted_kwh_per_km
 from .units import state_km, state_number
 
@@ -269,7 +269,7 @@ def _cost_per_100km_attrs(period: str) -> Callable[[FordEvEngine], dict[str, Any
 
         charged, cost = get("charger_energy"), get("cost")
         driving_cost, parked_cost = get("driving_cost"), get("parked_cost")
-        driving_only = max(driving_cost - (parked_cost or 0.0), 0.0) if driving_cost is not None else None
+        driving_only = driving_cost - (parked_cost or 0.0) if driving_cost is not None else None
         out: dict[str, Any] = {
             "km": _round(get("odometer"), 1),
             "driving_cost": _round(driving_cost, 2),
@@ -283,7 +283,7 @@ def _cost_per_100km_attrs(period: str) -> Callable[[FordEvEngine], dict[str, Any
             "solar_kwh": _round(get("charger_energy_solar"), 1),
             "home_share_pct": _share(get("charger_energy_home"), charged),
             # Solar is counted at the meter, losses included, so it is compared with what was billed.
-            "solar_share_pct": _share(get("charger_energy_solar"), _billed_home(engine, get("charger_energy_home"))),
+            "solar_share_pct": _share(get("charger_energy_solar"), get("billed_energy_home")),
             "price_per_kwh": round(cost / charged, 3) if cost is not None and charged else None,
         }
         if period == LIFETIME:
@@ -302,10 +302,6 @@ def _share(part: float | None, whole: float | None) -> float | None:
     if part is None or not whole or whole <= 0:
         return None
     return round(min(part / whole, 1.0) * 100, 1)
-
-
-def _billed_home(engine: FordEvEngine, kwh: float | None) -> float | None:
-    return kwh * (1 + engine.loss_pct(False) / 100) if kwh is not None else None
 
 
 def _battery_price_attrs(engine: FordEvEngine) -> dict[str, Any]:
@@ -435,14 +431,27 @@ def _measured_by_temperature(engine: FordEvEngine) -> dict[str, Any]:
     return {"by_temperature": rows}
 
 
+def _week_trips(engine: FordEvEngine) -> list[dict[str, Any]]:
+    """The trips of the last seven days, from the log: the short list keeps only the last 50."""
+    return engine.trip_log.query(dt_util.utcnow().timestamp() - WEEK_S)
+
+
 def _trips_7d(engine: FordEvEngine) -> int:
-    return trip_statistics(engine.state.trips, dt_util.utcnow().timestamp()).get("trips_7d", 0)
+    return len(_week_trips(engine))
 
 
 def _trip_attrs(engine: FordEvEngine) -> dict[str, Any]:
-    stats = trip_statistics(engine.state.trips, dt_util.utcnow().timestamp())
-    stats.pop("trips_7d", None)
+    stats = trip_statistics(engine.state.trips)
+    if stats["trips"]:
+        stats["km_7d"] = round(sum(r["km"] for r in _week_trips(engine)), 1)
     return {**stats, "by_speed": speed_rows(engine.state.speed_bins)}
+
+
+def _measured_consumption(engine: FordEvEngine) -> float | None:
+    """Over every trip with measured energy: the temperature bands, and from the log the trips
+    without a temperature, which are in no band."""
+    unbanded = [r for r in engine.trip_log.records if r.get("temp") is None and r.get("kwh") is not None]
+    return measured_consumption(engine.state.temp_bins, unbanded)
 
 
 def _charging_power(engine: FordEvEngine) -> float | None:
@@ -752,7 +761,7 @@ SENSORS: tuple[FordEvSensorDescription, ...] = (
     ),
     FordEvSensorDescription(
         key="consumption_by_temperature",
-        value_fn=lambda e: measured_consumption(e.state.temp_bins),
+        value_fn=_measured_consumption,
         attrs_fn=_measured_by_temperature,
         **_CONSUMPTION,
     ),

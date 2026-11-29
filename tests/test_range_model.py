@@ -73,10 +73,10 @@ def test_trip_odometer_backwards_resyncs():
     assert st.model_energy == 50
 
 
-def test_short_trip_accumulates():
+def test_short_trip_accumulates_in_the_cycle():
     st = account_trip(RangeModelState(model_energy=50, odo_accounted=1000), TripInput(1000.3, 0, 60, 5, 5, 21, True), 60)
-    assert st.odo_accounted == 1000
-    assert st.cycle_km == 0
+    assert st.odo_accounted == 1000.3
+    assert st.cycle_km == pytest.approx(0.3)
 
 
 def test_first_trip_sets_baseline():

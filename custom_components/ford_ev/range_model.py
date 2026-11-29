@@ -135,7 +135,16 @@ def account_trip(st: RangeModelState, trip: TripInput, capacity_kwh: float) -> R
     if km < 0:
         return replace(st, odo_accounted=trip.odometer_km)
     if km < MIN_TRIP_KM:
-        return st
+        # Not a trip: its distance is driven at the end temperature, without climate, and not
+        # carried into the next trip.
+        x1 = drive_kwh(km, trip.end_temp_c)
+        return replace(
+            st,
+            odo_accounted=trip.odometer_km,
+            model_energy=None if st.model_energy is None else max(st.model_energy - st.a * x1, -capacity_kwh),
+            cycle_x_drive=st.cycle_x_drive + x1,
+            cycle_km=st.cycle_km + km,
+        )
 
     hours_raw = (trip.end_ts - trip.start_ts) / 3600 if trip.start_ts is not None else 0.0
     valid = (

@@ -469,7 +469,7 @@ def test_speed_bands():
 
 
 def test_trip_statistics():
-    assert trip_statistics([], 0.0) == {"trips": 0}
+    assert trip_statistics([]) == {"trips": 0}
     now = 10 * 86400.0
     trips = [
         {"end_ts": now - 8 * 86400, "km": 4.0, "kwh": 1.0, "pred": 0.8},
@@ -477,9 +477,8 @@ def test_trip_statistics():
         {"end_ts": now - 3600, "km": 40.0, "kwh": 8.0, "pred": 6.0},
         {"end_ts": now - 60, "km": 50.0, "kwh": 12.0, "pred": 9.0},
     ]
-    stats = trip_statistics(trips, now)
+    stats = trip_statistics(trips)
     assert stats["trips"] == 4
-    assert (stats["trips_7d"], stats["km_7d"]) == (3, 96.0)
     assert (stats["mean_km"], stats["median_km"], stats["longest_km"]) == (25.0, 23.0, 50.0)
     assert stats["short_trip_km_pct"] == 10
     assert (stats["best_kwh100"], stats["worst_kwh100"]) == (20.0, 24.0)

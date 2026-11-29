@@ -61,6 +61,9 @@ class EngineState:
     charger_energy: float = 0.0
     charger_energy_home: float = 0.0
     charger_energy_solar: float = 0.0
+    # What the meter billed for charging at home: the charger's kWh plus the losses set when it was
+    # charged. None in state stored before 0.6.3 until it is derived.
+    billed_energy_home: float | None = 0.0
     # Saved by the solar energy, at the price difference when it was charged. None in state stored
     # before 0.6.1 until the solar energy charged so far is valued.
     solar_savings: float | None = 0.0
@@ -137,6 +140,8 @@ class EngineState:
             st.cost_home = st.cost
         if "solar_savings" not in data and st.charger_energy_solar > 0:
             st.solar_savings = None
+        if "billed_energy_home" not in data and st.charger_energy_home > 0:
+            st.billed_energy_home = None
         st.soc =_build(SocAccountingState, data.get("soc") or {})
         st.model = _build(RangeModelState, data.get("model") or {})
         settings = _build(Settings, data.get("settings") or {})

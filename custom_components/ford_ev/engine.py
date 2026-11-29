@@ -176,6 +176,7 @@ class FordEvEngine(PricingMixin):
         self._record_prices()
         self._ensure_cost_seed()
         self._ensure_solar_savings()
+        self._ensure_billed_home()
         if self.first_start:
             self._seed_model()
         elif self.state.model.cycle_deficit is None and self.state.model.model_energy is not None:
@@ -317,6 +318,24 @@ class FordEvEngine(PricingMixin):
                 previous["solar_savings"] = previous["charger_energy_solar"] * saving
         return True
 
+    def _ensure_billed_home(self) -> None:
+        """Derive the energy billed at home for state from before 0.6.3, once.
+
+        That state kept only the charger's kWh: the losses set now are added, in the total and in
+        every report period, which is what the solar share was compared with until then.
+        """
+        st = self.state
+        if st.billed_energy_home is not None:
+            return
+        factor = 1 + self.loss_pct(False) / 100
+        st.billed_energy_home = st.charger_energy_home * factor
+        for snap in st.periods.snapshots.values():
+            if "charger_energy_home" in snap.values:
+                snap.values["billed_energy_home"] = snap.values["charger_energy_home"] * factor
+        for previous in st.periods.previous.values():
+            if "charger_energy_home" in previous:
+                previous["billed_energy_home"] = previous["charger_energy_home"] * factor
+
     def totals(self) -> dict[str, float]:
         """Cumulative counters used for report periods."""
         st = self.state
@@ -336,6 +355,8 @@ class FordEvEngine(PricingMixin):
             totals["driving_cost"] = st.driving_cost
         if st.solar_savings is not None:
             totals["solar_savings"] = st.solar_savings
+        if st.billed_energy_home is not None:
+            totals["billed_energy_home"] = st.billed_energy_home
         if st.last_odometer_km is not None:
             totals["odometer"] = st.last_odometer_km
             totals["distance"] = st.last_odometer_km
@@ -583,6 +604,8 @@ class FordEvEngine(PricingMixin):
             priced = price_charge(kwh, self.loss_pct(dc), price, solar_kwh, solar_price)
             st.charger_energy_home += kwh
             st.charger_energy_solar += priced.solar_kwh
+            if st.billed_energy_home is not None:
+                st.billed_energy_home += priced.billed_kwh
             if st.solar_savings is not None:
                 st.solar_savings += priced.solar_kwh * max(price - solar_price, 0.0)
             st.cost_home += priced.cost
@@ -628,6 +651,8 @@ class FordEvEngine(PricingMixin):
         }
         if st.solar_savings is not None:
             added["solar_savings"] = priced.solar_kwh * max(price - solar_price, 0.0) if home else 0.0
+        if st.billed_energy_home is not None:
+            added["billed_energy_home"] = priced.billed_kwh if home else 0.0
         for counter, value in added.items():
             setattr(st, counter, getattr(st, counter) + value)
         if st.session is not None:
