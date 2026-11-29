@@ -64,6 +64,7 @@ from .range_model import (
     first_cycle_deficit,
     model_soc,
     seed_drive_factor,
+    sync_full,
 )
 from .state import STORAGE_VERSION, ChargingSession, EngineState
 from .trip_log import LATE_POSITION_S, Position, TripLog, build_record, position_of
@@ -855,6 +856,12 @@ class FordEvEngine(PricingMixin):
                 self._unpark(p["late_kwh"], p["late_cost"])
             kwh = None if p.get("kwh") is None and not p["late_kwh"] else (p.get("kwh") or 0.0) + p["late_kwh"]
             cost = None if p.get("cost") is None and not p["late_kwh"] else (p.get("cost") or 0.0) + p["late_cost"]
+            # Booked as parked when the drive closed: taken back there, not in a period begun since.
+            booked_kwh = (p.get("kwh") or 0.0) + p["late_kwh"]
+            booked_cost = (p.get("cost") or 0.0) + p["late_cost"] if p.get("kwh") else p["late_cost"]
+            if booked_kwh:
+                booked_day = dt_util.as_local(dt_util.utc_from_timestamp(p["end_ts"])).date()
+                self._shift_periods(booked_day, {"parked_energy": -booked_kwh, "parked_cost": -booked_cost})
         end_soc = p["end_soc"] if p.get("end_soc") is not None else self.current_soc()
         end_pos = p["end_pos"] if p.get("end_pos") is not None else position_of(self.fcq_state("tracker"))
         before = replace(st.model, trip_start_ts=p["start_ts"], trip_start_temp=p["start_temp"])
@@ -1978,6 +1985,10 @@ class FordEvEngine(PricingMixin):
     def _calibrate(self, now_ts: float, end_deficit: float = 0.0) -> None:
         """Close the cycle. end_deficit is what the battery is short of full: 0 at 100 %."""
         if not calibration_allowed(self.state.model, now_ts):
+            # Too soon after the last calibration, or too little charged to refit: the battery is
+            # still known to be full (or at the target), and the model battery follows.
+            self.state.model = sync_full(self.state.model, self.capacity_kwh, end_deficit)
+            self.notify_listeners()
             self.save()
             return
         session_kwh, start_soc_car, start_soc_model, from_soc = self._calibration_session()

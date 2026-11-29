@@ -81,6 +81,8 @@ class RangeModelState:
     cycle_x_drive: float = 0.0
     cycle_x_hvac: float = 0.0
     cycle_charged: float = 0.0
+    # cycle_charged when the model battery was last set to a known full battery without a calibration.
+    cycle_charged_synced: float = 0.0
     cycle_km: float = 0.0
     # Energy used while parked in this cycle (also with the ignition on, not moving): not driving.
     cycle_parked: float = 0.0
@@ -218,6 +220,15 @@ def capacity_estimate(session_kwh: float | None, start_soc_car: float | None) ->
     return session_kwh / (100 - start_soc_car) * 100
 
 
+def sync_full(st: RangeModelState, capacity_kwh: float, end_deficit: float = 0.0) -> RangeModelState:
+    """A full battery (or the charge target) the factors may not be refitted at: the model battery
+    is set to it all the same, once per charge. The cycle goes on to the next calibration, whose
+    two ends are full batteries too."""
+    if st.model_energy is None or st.cycle_charged <= st.cycle_charged_synced:
+        return st
+    return replace(st, model_energy=capacity_kwh - end_deficit, cycle_charged_synced=st.cycle_charged)
+
+
 def calibration_allowed(st: RangeModelState, now_ts: float) -> bool:
     """Enough charged this cycle, and not calibrated in the last 6 hours."""
     if st.cycle_charged < MIN_CYCLE_CHARGED_KWH:
@@ -320,6 +331,7 @@ def calibrate(
         cycle_x_drive=0.0,
         cycle_x_hvac=0.0,
         cycle_charged=0.0,
+        cycle_charged_synced=0.0,
         cycle_km=0.0,
         cycle_parked=0.0,
         cycle_deficit=end_deficit,
