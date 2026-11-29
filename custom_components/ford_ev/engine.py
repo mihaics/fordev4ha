@@ -88,6 +88,9 @@ MIN_EFFICIENCY_POINTS = 20.0
 MIN_POWER_STEP_S = 120
 # Outside these the state of charge jumped (it drifts and is corrected); the session is left out.
 EFFICIENCY_BOUNDS_PCT = (75.0, 105.0)
+# The car's entities change together, one poll apart: a counter step this soon before the plug
+# status is in the same update.
+SAME_UPDATE_S = 5.0
 # "Unsupported" is a transient FCQ value; it must not overwrite the last real value.
 _INVALID = (STATE_UNKNOWN, STATE_UNAVAILABLE, "Unsupported")
 
@@ -134,6 +137,9 @@ class FordEvEngine(PricingMixin):
         self._solar_kwh = 0.0
         # Power of the running charge, from the last step of the charger counter; not persisted.
         self.charging_power_kw: float | None = None
+        # The last change of the charger counter while no session was open, with the totals
+        # before it; not persisted.
+        self._free_step: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -525,6 +531,18 @@ class FordEvEngine(PricingMixin):
                 elif not session.counter_seen and reading > last > 0:
                     session.counter_missed_kwh = last
                 session.counter_seen = True
+        elif reading != last:
+            self._free_step = {
+                "ts": now_ts,
+                "before": last,
+                "after": reading,
+                "charger": st.charger_energy,
+                "cost": st.cost,
+                "added": st.soc.energy_added,
+                "soc": st.soc.last_soc,
+                "model_soc": model_soc(st.model, self.capacity_kwh),
+                "dc_kwh": increment if dc else 0.0,
+            }
         if reading != st.charger_last_reading:
             # The energy of the next step builds up from this change on.
             st.charger_last_ts = now_ts
@@ -683,8 +701,9 @@ class FordEvEngine(PricingMixin):
 
     def _start_session(self) -> None:
         st = self.state
-        st.session = ChargingSession(
-            start_ts=dt_util.utcnow().timestamp(),
+        now_ts = dt_util.utcnow().timestamp()
+        session = ChargingSession(
+            start_ts=now_ts,
             start_soc=self.current_soc(),
             charger_at_start=st.charger_energy,
             added_at_start=st.soc.energy_added,
@@ -693,6 +712,20 @@ class FordEvEngine(PricingMixin):
             home=self.is_home(),
             home_known=False,
         )
+        step, self._free_step = self._free_step, None
+        if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S:
+            # The car reports the counter before the plug status in the same update: the run's
+            # first step was counted just before the session opened. The session starts before it.
+            session.charger_at_start, session.cost_at_start = step["charger"], step["cost"]
+            session.added_at_start, session.dc_kwh = step["added"], step["dc_kwh"]
+            if step["soc"] is not None:
+                session.start_soc = step["soc"]
+            session.model_soc_at_start = step["model_soc"]
+            session.counter_seen = True
+            before = step["before"]
+            if before is not None and step["after"] > before > 0:
+                session.counter_missed_kwh = before
+        st.session = session
         self._solar_reset(st.session.start_ts)
         self.charging_power_kw = None
         self.emit("charging", "session_started", {"start_soc": st.session.start_soc, "location": self._location()})

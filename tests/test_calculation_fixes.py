@@ -54,6 +54,7 @@ async def test_restart_missed_at_the_start_of_a_session_is_reconciled(hass, fcq,
     entry = await async_setup_ford_ev(hass, fcq, options={"price_fixed": 1.0, "ac_loss_pct": 0})
     got = capture(hass, entry.entry_id)
     await reading(fcq, 5.0)  # left by the previous session
+    await advance(hass, freezer, 600)
     await fcq.set("evccstatus", "C")
     await reading(fcq, 5.0)  # still the old value when the new session starts
     await reading(fcq, 9.0)  # the new run started from zero, the reading below 5 was never seen
@@ -71,6 +72,7 @@ async def test_restart_missed_at_the_start_of_a_session_is_reconciled(hass, fcq,
 async def test_counter_that_went_on_from_the_previous_value_and_matches_is_not_changed(hass, fcq, freezer):
     entry = await async_setup_ford_ev(hass, fcq)
     await reading(fcq, 5.0)
+    await advance(hass, freezer, 600)
     await fcq.set("evccstatus", "C")
     for value in (5.0, 6.0, 9.0):
         await reading(fcq, value)
@@ -83,6 +85,7 @@ async def test_counter_that_went_on_from_the_previous_value_and_matches_is_not_c
 async def test_restart_seen_at_the_start_of_a_session_is_exact(hass, fcq, freezer):
     entry = await async_setup_ford_ev(hass, fcq)
     await reading(fcq, 5.0)
+    await advance(hass, freezer, 600)
     await fcq.set("evccstatus", "C")
     for value in (5.0, 0.5, 4.5):
         await reading(fcq, value)
@@ -92,9 +95,61 @@ async def test_restart_seen_at_the_start_of_a_session_is_exact(hass, fcq, freeze
     assert engine_of(entry).state.charger_energy == pytest.approx(4.5)
 
 
+async def test_missed_start_reported_before_the_plug_status_is_reconciled(hass, fcq, freezer):
+    entry = await async_setup_ford_ev(hass, fcq, options={"price_fixed": 1.0, "ac_loss_pct": 0})
+    got = capture(hass, entry.entry_id)
+    await reading(fcq, 5.0)  # left by the previous session
+    # The car reports the counter before the plug status in the same update.
+    await reading(fcq, 9.0)
+    await fcq.set("evccstatus", "C")
+    await reading(fcq, 12.0)
+    await fcq.set("soc", "70")  # 12 kWh by state of charge
+    await fcq.set("evccstatus", "B")
+    await advance(hass, freezer, 121)
+    st = engine_of(entry).state
+    assert st.charger_energy == pytest.approx(12.0)
+    assert st.cost == pytest.approx(12.0)
+    data = got[-1][2]
+    assert data["kwh"] == pytest.approx(12.0)
+    assert data["estimated_kwh"] == pytest.approx(5.0)
+
+
+async def test_first_step_reported_before_the_plug_status_belongs_to_the_session(hass, fcq, freezer):
+    entry = await async_setup_ford_ev(hass, fcq, options={"price_fixed": 1.0, "ac_loss_pct": 0})
+    got = capture(hass, entry.entry_id)
+    await reading(fcq, 5.0)
+    await reading(fcq, 1.0)  # the new run, from zero, before the plug status
+    await fcq.set("evccstatus", "C")
+    await reading(fcq, 3.0)
+    await fcq.set("soc", "55")  # 3 kWh by state of charge
+    await fcq.set("evccstatus", "B")
+    await advance(hass, freezer, 121)
+    st = engine_of(entry).state
+    assert st.charger_energy == pytest.approx(3.0)
+    data = got[-1][2]
+    assert data["kwh"] == pytest.approx(3.0)
+    assert data["cost"] == pytest.approx(3.0)
+    assert data["estimated_kwh"] == 0
+
+
+async def test_counter_step_well_before_the_plug_status_is_not_the_sessions(hass, fcq, freezer):
+    entry = await async_setup_ford_ev(hass, fcq)
+    got = capture(hass, entry.entry_id)
+    await reading(fcq, 5.0)
+    await reading(fcq, 1.0)
+    await advance(hass, freezer, 600)
+    await fcq.set("evccstatus", "C")
+    await reading(fcq, 3.0)
+    await fcq.set("evccstatus", "B")
+    await advance(hass, freezer, 121)
+    assert engine_of(entry).state.charger_energy == pytest.approx(3.0)
+    assert got[-1][2]["kwh"] == pytest.approx(2.0)
+
+
 async def test_value_left_below_the_rounding_is_not_reconciled(hass, fcq, freezer):
     entry = await async_setup_ford_ev(hass, fcq)
     await reading(fcq, 0.5)  # at most 0.5 kWh can be missing: less than the rounding of the state of charge
+    await advance(hass, freezer, 600)
     await fcq.set("evccstatus", "C")
     for value in (0.5, 1.5, 4.5):
         await reading(fcq, value)
@@ -108,6 +163,7 @@ async def test_missed_start_adds_at_most_the_value_left(hass, fcq, freezer):
     entry = await async_setup_ford_ev(hass, fcq)
     got = capture(hass, entry.entry_id)
     await reading(fcq, 2.0)
+    await advance(hass, freezer, 600)
     await fcq.set("evccstatus", "C")
     await reading(fcq, 6.0)  # 4 counted; a missed start hid 2 kWh
     await fcq.set("soc", "65")  # 9 kWh by state of charge: the rest is a jump
