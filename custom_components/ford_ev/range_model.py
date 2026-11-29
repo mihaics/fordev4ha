@@ -326,12 +326,27 @@ def calibrate(
     return new_state, result
 
 
-def seed_drive_factor(soc: float | None, range_km: float | None, capacity_kwh: float, temp_c: float) -> float:
-    """Initial drive factor from the car's own range estimate."""
+def seed_drive_factor(
+    soc: float | None,
+    range_km: float | None,
+    capacity_kwh: float,
+    temp_c: float,
+    setpoint_c: float = 21.0,
+    climate_on: bool = False,
+    avg_speed: float = 45.0,
+    b: float = 1.0,
+) -> float:
+    """Initial drive factor from the car's own range estimate.
+
+    The prediction adds the climate energy per km to the driving energy: the drive factor takes
+    the rest of the consumption the car's range implies, so the starting range is the car's. When
+    climate alone takes more than that, the factor stays at its lower bound and the range is lower.
+    """
     if soc is None or soc < 20 or range_km is None or range_km <= 0:
         return 1.0
     implied = soc / 100 * capacity_kwh / range_km
-    return _clamp(implied / drive_kwh(1, temp_c), A_BOUNDS)
+    climate = b * climate_kw(temp_c, setpoint_c, climate_on) / max(avg_speed, MIN_SPEED)
+    return _clamp((implied - climate) / drive_kwh(1, temp_c), A_BOUNDS)
 
 
 def first_cycle_deficit(st: RangeModelState, capacity_kwh: float) -> float:

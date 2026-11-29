@@ -117,12 +117,12 @@ async def test_charge_end(hass, fcq):
 
 async def test_model_sensors(hass, fcq):
     await async_setup_ford_ev(hass, fcq)
-    # Seeded drive factor: 50 % of 60 kWh over 200 km = 0.15 kWh/km -> a = 0.15 / 0.16.
-    # 20 °C, climate on at 21 °C, average speed 45: a * 0.16 + 0.12 / 45 kWh/km
-    cons = (0.15 + 0.12 / 45) * 100
-    assert float(state(hass, "sensor", "model_consumption").state) == pytest.approx(cons, abs=0.01)
+    # 50 % of 60 kWh over the car's 200 km = 0.15 kWh/km. At 20 °C with climate on at 21 °C and
+    # 45 km/h, 0.12 / 45 kWh/km of it is climate: the drive factor takes the rest, so the model
+    # starts at the car's consumption and range.
+    assert float(state(hass, "sensor", "model_consumption").state) == pytest.approx(15.0, abs=0.01)
     assert float(state(hass, "sensor", "model_soc").state) == pytest.approx(50)
-    assert float(state(hass, "sensor", "model_range").state) == pytest.approx(30 / cons * 100, abs=0.5)
+    assert float(state(hass, "sensor", "model_range").state) == pytest.approx(200, abs=0.5)
     assert float(state(hass, "sensor", "outside_temperature").state) == 20
 
 

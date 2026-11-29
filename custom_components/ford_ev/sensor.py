@@ -381,20 +381,39 @@ def _parked_attrs(engine: FordEvEngine) -> dict[str, Any]:
     }
 
 
-def _charge_to_target(engine: FordEvEngine) -> tuple[float, float] | None:
-    """(kWh, cost) to reach the charge target where the car is now."""
+def _to_target_kwh(engine: FordEvEngine) -> tuple[float, float] | None:
+    """(battery kWh, charger kWh) from the state of charge now to the charge target.
+
+    The charger reports more than reaches the battery: the battery energy is divided by the charging
+    efficiency measured so far, 100 % until a session has measured it.
+    """
     soc = engine.current_soc()
-    home = engine.is_home()
-    price = engine.price() if home else engine.public_price()
-    if soc is None or price is None:
+    if soc is None:
         return None
-    kwh = max(engine.state.settings.charge_target - soc, 0.0) / 100 * engine.capacity_kwh
+    battery = max(engine.state.settings.charge_target - soc, 0.0) / 100 * engine.capacity_kwh
+    return battery, battery / (engine.charging_efficiency() or 1.0)
+
+
+def _charge_to_target(engine: FordEvEngine) -> tuple[float, float, float] | None:
+    """(charger kWh, cost, battery kWh) to reach the charge target where charging is billed.
+
+    While a session is open, where it is billed and its charging type, not where the car is now.
+    """
+    home = engine.billing_at_home()
+    price = engine.price() if home else engine.public_price()
+    kwh = _to_target_kwh(engine)
+    if kwh is None or price is None:
+        return None
+    battery, charger = kwh
+    session = engine.state.session
     dc = not home
-    if dc and engine.is_plugged():
+    if session is not None and session.dc is not None:
+        dc = session.dc
+    elif dc and engine.is_plugged():
         # Away from home the charger is assumed to be DC, unless the car says it is AC.
         charging = engine.fcq_state("elvehcharging")
         dc = "AC" not in str((charging.attributes.get("chargingType") if charging else "") or "").upper()
-    return kwh, kwh * (1 + engine.loss_pct(dc) / 100) * price
+    return charger, charger * (1 + engine.loss_pct(dc) / 100) * price, battery
 
 
 def _charge_to_target_cost(engine: FordEvEngine) -> float | None:
@@ -404,7 +423,13 @@ def _charge_to_target_cost(engine: FordEvEngine) -> float | None:
 
 def _charge_to_target_attrs(engine: FordEvEngine) -> dict[str, Any]:
     result = _charge_to_target(engine)
-    return {"kwh": round(result[0], 1) if result else None, "location": "home" if engine.is_home() else "away"}
+    efficiency = engine.charging_efficiency()
+    return {
+        "kwh": round(result[0], 1) if result else None,
+        "battery_kwh": round(result[2], 1) if result else None,
+        "efficiency_pct": round(efficiency * 100, 1) if efficiency else None,
+        "location": "home" if engine.billing_at_home() else "away",
+    }
 
 
 def _capacity_estimate(engine: FordEvEngine) -> float | None:
@@ -458,9 +483,9 @@ def _charging_power(engine: FordEvEngine) -> float | None:
 
 def _charging_power_attrs(engine: FordEvEngine) -> dict[str, Any]:
     power = _charging_power(engine)
-    soc = engine.current_soc()
-    kwh = max(engine.state.settings.charge_target - soc, 0.0) / 100 * engine.capacity_kwh if soc is not None else None
-    return {"to_target_min": round(kwh / power * 60) if power and kwh is not None else None}
+    kwh = _to_target_kwh(engine)
+    # The power is the charger's: the charger's energy to the target, not the battery's.
+    return {"to_target_min": round(kwh[1] / power * 60) if power and kwh is not None else None}
 
 
 def _session_attrs(engine: FordEvEngine) -> dict[str, Any]:

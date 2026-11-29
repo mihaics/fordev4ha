@@ -41,8 +41,9 @@ async def test_first_start_seeds_model(hass, fcq):
     await fcq.set("elveh", "240")
     entry = await async_setup_ford_ev(hass, fcq)
     model = engine_of(entry).state.model
-    assert model.a == pytest.approx(1.25)
-    assert model.a0 == pytest.approx(1.25)
+    # 0.2 kWh/km from the car's range, less the climate energy per km at 45 km/h.
+    assert model.a == pytest.approx((0.2 - 0.12 / 45) / 0.16)
+    assert model.a0 == pytest.approx((0.2 - 0.12 / 45) / 0.16)
     assert model.model_energy == pytest.approx(48.0)
     assert model.odo_accounted == 1000
 
@@ -198,7 +199,7 @@ async def test_reset_range_model(hass, fcq, freezer):
     eng.state.model.calibrations = 3
     eng.state.model.avg_speed = 55.0
     eng.reset_range_model()
-    assert eng.state.model.a == pytest.approx(1.25)
+    assert eng.state.model.a == pytest.approx((0.2 - 0.12 / 55) / 0.16)  # at the average speed kept
     assert eng.state.model.calibrations == 0
     assert eng.state.model.avg_speed == 55.0
     assert eng.state.model.model_energy == pytest.approx(48.0)

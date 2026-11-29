@@ -372,6 +372,18 @@ class FordEvEngine(PricingMixin):
         """The car is in the home zone."""
         return self._last_valid.get("tracker") == "home"
 
+    def billing_at_home(self) -> bool:
+        """Where charging is billed: an open session's place once known, else where the car is."""
+        session = self.state.session
+        if session is not None and session.home_known:
+            return session.home
+        return self.is_home()
+
+    def charging_efficiency(self) -> float | None:
+        """Share of the charger's energy that reached the battery, over the measured sessions."""
+        st = self.state
+        return st.eff_battery_kwh / st.eff_charger_kwh if st.eff_charger_kwh > 0 and st.eff_battery_kwh > 0 else None
+
     def is_plugged(self) -> bool:
         """The charging cable is connected."""
         return self._last_valid.get("evccstatus") in ("B", "C") or self._last_valid.get("elvehplug") == "CONNECTED"
@@ -1894,7 +1906,17 @@ class FordEvEngine(PricingMixin):
     def _seeded_model(self, avg_speed: float | None = None) -> RangeModelState:
         soc = state_number(self.fcq_state("soc"))
         temp = self.current_temp_c()
-        a0 = seed_drive_factor(soc, state_km(self.fcq_state("elveh")), self.capacity_kwh, temp if temp is not None else 20.0)
+        speed = avg_speed if avg_speed is not None else RangeModelState().avg_speed
+        settings = self.state.settings
+        a0 = seed_drive_factor(
+            soc,
+            state_km(self.fcq_state("elveh")),
+            self.capacity_kwh,
+            temp if temp is not None else 20.0,
+            settings.climate_setpoint,
+            settings.climate_on,
+            speed,
+        )
         capacity = self.capacity_kwh
         energy = soc / 100 * capacity if soc is not None else None
         model = RangeModelState(

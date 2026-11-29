@@ -22,7 +22,7 @@ async def test_reset_service(hass, fcq):
     await hass.services.async_call(DOMAIN, "reset_range_model", {}, blocking=True)
     model = entry.runtime_data.engine.state.model
     assert model.calibrations == 0
-    assert model.a == pytest.approx(1.25)
+    assert model.a == pytest.approx((0.2 - 0.12 / 45) / 0.16)
 
 
 async def test_reset_with_entry_id(hass, fcq, fcq2):
