@@ -330,7 +330,7 @@ Entity IDs follow the pattern `<platform>.ev_<entity name>`, for example `sensor
 | Projected driving cost this month | The month so far extended to the end of the month. Empty until 3 days of the month are tracked. Attributes: projected km; km and cost of a year at the km per day driven lately. |
 | Cost to charge to target | Cost of charging from the current level to the charge target, at the home price at home and the public price elsewhere. Attribute: kWh. |
 | Saved vs fuel | What the distance driven would have cost in fuel, minus the driving cost. Only with a fuel car consumption set. Attributes: week, month, year. |
-| Saved by solar | Solar energy charged times the difference between the home price and the solar kWh price. Only with a solar power sensor. Attributes: week, month, year. |
+| Saved by solar | Solar energy charged times the difference between the home price and the solar kWh price at the time it was charged. Only with a solar power sensor. Attributes: week, month, year. |
 | CO2 saved vs fuel | kg of CO2 the distance driven would have emitted from fuel, minus those of the electricity used (energy used plus AC losses). Only with the fuel car consumption and both CO2 figures set. Attributes: week, month, year. |
 
 **Range model**

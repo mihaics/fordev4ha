@@ -169,6 +169,7 @@ class FordEvEngine(PricingMixin):
         self._init_baselines()
         self._record_prices()
         self._ensure_cost_seed()
+        self._ensure_solar_savings()
         if self.first_start:
             self._seed_model()
         elif self.state.model.cycle_deficit is None and self.state.model.model_energy is not None:
@@ -287,6 +288,29 @@ class FordEvEngine(PricingMixin):
                 previous["driving_cost"] = previous["energy_used"] * price
         return True
 
+    def _ensure_solar_savings(self) -> bool:
+        """Value the solar energy charged before savings were added up, once. True when it did.
+
+        State from before 0.6.1 kept only the solar kWh: they are valued at the price difference
+        now, in the total and in every report period, which is what the savings showed until
+        then. Waits for the home price and a configured solar price.
+        """
+        st = self.state
+        if st.solar_savings is not None:
+            return False
+        price, solar_price = self.price(), self.known_solar_price()
+        if price is None or solar_price is None:
+            return False
+        saving = max(price - solar_price, 0.0)
+        st.solar_savings = st.charger_energy_solar * saving
+        for snap in st.periods.snapshots.values():
+            if "charger_energy_solar" in snap.values:
+                snap.values["solar_savings"] = snap.values["charger_energy_solar"] * saving
+        for previous in st.periods.previous.values():
+            if "charger_energy_solar" in previous:
+                previous["solar_savings"] = previous["charger_energy_solar"] * saving
+        return True
+
     def totals(self) -> dict[str, float]:
         """Cumulative counters used for report periods."""
         st = self.state
@@ -304,6 +328,8 @@ class FordEvEngine(PricingMixin):
         }
         if st.battery_value is not None:
             totals["driving_cost"] = st.driving_cost
+        if st.solar_savings is not None:
+            totals["solar_savings"] = st.solar_savings
         if st.last_odometer_km is not None:
             totals["odometer"] = st.last_odometer_km
             totals["distance"] = st.last_odometer_km
@@ -487,10 +513,18 @@ class FordEvEngine(PricingMixin):
         increment = charger_increment(st.charger_last_reading, reading)
         if st.session is not None and increment > 0 and since is not None and now_ts - since >= MIN_POWER_STEP_S:
             self.charging_power_kw = increment / ((now_ts - since) / 3600)
-        if st.session is not None:
-            if st.session.counter_seen and st.charger_last_reading is not None and reading < st.charger_last_reading:
-                st.session.counter_restarts += 1
-            st.session.counter_seen = True
+        session, last = st.session, st.charger_last_reading
+        if session is not None:
+            if last is None:
+                session.counter_seen = True
+            elif reading != last:
+                # The value an earlier run left can be reported again when a session starts; only
+                # a change of it is this session's.
+                if session.counter_seen and reading < last:
+                    session.counter_restarts += 1
+                elif not session.counter_seen and reading > last > 0:
+                    session.counter_missed_kwh = last
+                session.counter_seen = True
         if reading != st.charger_last_reading:
             # The energy of the next step builds up from this change on.
             st.charger_last_ts = now_ts
@@ -520,15 +554,19 @@ class FordEvEngine(PricingMixin):
     def _add_charger_energy(self, kwh: float, dc: bool = False, solar_kwh: float = 0.0) -> None:
         self._roll()
         self._ensure_cost_seed()
+        self._ensure_solar_savings()
         st = self.state
         st.charger_energy += kwh
         if dc and st.session is not None:
             st.session.dc_kwh += kwh
         st.model = add_charge(st.model, kwh, self.capacity_kwh)
         if self._charging_at_home():
-            priced = price_charge(kwh, self.loss_pct(dc), self.price() or 0.0, solar_kwh, self.solar_price())
+            price, solar_price = self.price() or 0.0, self.solar_price()
+            priced = price_charge(kwh, self.loss_pct(dc), price, solar_kwh, solar_price)
             st.charger_energy_home += kwh
             st.charger_energy_solar += priced.solar_kwh
+            if st.solar_savings is not None:
+                st.solar_savings += priced.solar_kwh * max(price - solar_price, 0.0)
             st.cost_home += priced.cost
         else:
             priced = price_charge(kwh, self.loss_pct(dc), self.public_price() or 0.0)
@@ -553,11 +591,13 @@ class FordEvEngine(PricingMixin):
         driving are not touched: its energy may have been used before tracking started.
         """
         self._roll()
+        self._ensure_solar_savings()
         st = self.state
         loss = self.loss_pct(dc)
+        price, solar_price = self.price() or 0.0, self.solar_price()
         if home:
             billed = kwh * (1 + loss / 100)
-            priced = price_charge(kwh, loss, self.price() or 0.0, billed * solar_share, self.solar_price())
+            priced = price_charge(kwh, loss, price, billed * solar_share, solar_price)
         else:
             priced = price_charge(kwh, loss, self.public_price() or 0.0)
         amount = priced.cost if cost is None else cost
@@ -568,8 +608,14 @@ class FordEvEngine(PricingMixin):
             "cost": amount,
             "cost_home" if home else "cost_public": amount,
         }
+        if st.solar_savings is not None:
+            added["solar_savings"] = priced.solar_kwh * max(price - solar_price, 0.0) if home else 0.0
         for counter, value in added.items():
             setattr(st, counter, getattr(st, counter) + value)
+        if st.session is not None:
+            # The open session's energy and cost are measured from these counters.
+            st.session.charger_at_start += kwh
+            st.session.cost_at_start += amount
         self._shift_periods(dt_util.as_local(when).date(), added)
         summary = st.summary_totals
         if summary is not None and when.timestamp() < summary.get("ts", 0.0):
@@ -688,10 +734,14 @@ class FordEvEngine(PricingMixin):
         The counter restarts when a charging run restarts within a session, and the end of the
         earlier run is lost between two updates; some vehicles report no counter at all. In
         those two cases the session's rise in state of charge is used: when it exceeds what was
-        counted, the difference is added. After a restart, a gap up to RECONCILE_TOLERANCE_POINTS
-        is the rounding of the state of charge, not an undercount. A session whose counter ran
-        through is never changed, because the state of charge itself drifts and is corrected in
-        jumps.
+        counted, the difference is added. With a counter, a gap up to RECONCILE_TOLERANCE_POINTS
+        is the rounding of the state of charge, not an undercount.
+
+        The counter also starts from zero with each session. When its first change in the
+        session goes up from the value the run before left, that start may have been missed:
+        then exactly that value is missing, so at most that much is added, and only when it is
+        more than the rounding. Otherwise a session whose counter ran through is never changed,
+        because the state of charge itself drifts and is corrected in jumps.
         """
         st = self.state
         session = st.session
@@ -700,10 +750,12 @@ class FordEvEngine(PricingMixin):
         counted = st.charger_energy - session.charger_at_start
         added = st.soc.energy_added - session.added_at_start
         has_counter = counted - session.fallback_kwh > 0
-        if has_counter and not session.counter_restarts:
-            return
         tolerance = RECONCILE_TOLERANCE_POINTS / 100 * self.capacity_kwh if has_counter else 0.0
         missing = added - counted
+        if has_counter and not session.counter_restarts:
+            if session.counter_missed_kwh <= tolerance:
+                return
+            missing = min(missing, session.counter_missed_kwh - session.fallback_kwh)
         if missing > tolerance:
             self._add_charger_energy(missing, self._is_dc(self.fcq_state("elvehcharging")))
             session.fallback_kwh += missing
@@ -841,7 +893,8 @@ class FordEvEngine(PricingMixin):
     @callback
     def _on_price_change(self, _event: Event[EventStateChangedData]) -> None:
         recorded = self._record_prices()
-        if self._ensure_cost_seed():
+        seeded = self._ensure_cost_seed()
+        if self._ensure_solar_savings() or seeded:
             self._roll()
             self.save()
         elif recorded:

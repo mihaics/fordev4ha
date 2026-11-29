@@ -86,6 +86,12 @@ class PricingMixin:
         """Value of a solar kWh used for charging; 0 when not set."""
         return self._configured_price(CONF_SOLAR_PRICE_ENTITY, CONF_SOLAR_PRICE_FIXED) or 0.0
 
+    def known_solar_price(self) -> float | None:
+        """Value of a solar kWh; 0 when not set, None while a configured price is not known yet."""
+        if not self._has_price(CONF_SOLAR_PRICE_ENTITY, CONF_SOLAR_PRICE_FIXED):
+            return 0.0
+        return self._configured_price(CONF_SOLAR_PRICE_ENTITY, CONF_SOLAR_PRICE_FIXED)
+
     def fuel_price(self) -> float | None:
         """Price of a litre of fuel, for the comparison with a combustion car."""
         return self._configured_price(CONF_FUEL_PRICE_ENTITY, CONF_FUEL_PRICE_FIXED)

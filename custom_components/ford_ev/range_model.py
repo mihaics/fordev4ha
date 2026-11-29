@@ -243,7 +243,8 @@ def calibrate(
     estimate = capacity_estimate(session_kwh, session_start_soc_car) if estimate_capacity else None
     soc_start_charger = None
     if session_kwh is not None and session_kwh > 0:
-        soc_start_charger = 100 - session_kwh / capacity_kwh * 100
+        # The session ended end_deficit short of full.
+        soc_start_charger = 100 - (session_kwh + end_deficit) / capacity_kwh * 100
 
     result = CalibrationResult(
         valid=valid,

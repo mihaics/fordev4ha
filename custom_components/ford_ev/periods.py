@@ -7,7 +7,7 @@ the counters when tracking started and never rolls.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 PERIODS = ("day", "week", "month", "year")
 LIFETIME = "total"
@@ -54,7 +54,13 @@ def roll_periods(st: PeriodState, now_local: datetime, totals: dict[str, float])
             snapshots[period] = PeriodSnapshot(start, dict(totals))
             continue
         if snap.start != start:
-            previous[period] = {c: totals[c] - snap.values[c] for c in snap.values if c in totals}
+            before = period_start(period, datetime.combine(date.fromisoformat(start) - timedelta(days=1), time()))
+            if snap.start == before.isoformat():
+                previous[period] = {c: totals[c] - snap.values[c] for c in snap.values if c in totals}
+            else:
+                # Stopped across more than one boundary: what the counters gained belongs to an older
+                # period, and nothing was recorded in the one just finished.
+                previous[period] = {c: 0.0 for c in snap.values if c in totals}
             snapshots[period] = PeriodSnapshot(start, dict(totals))
             continue
         missing = {c: v for c, v in totals.items() if c not in snap.values}

@@ -100,7 +100,7 @@ def test_set_distance_start_needs_the_period():
 def test_corrected_baseline_ends_with_its_period():
     start = {"odometer": 1200.0, "distance": 1200.0}
     st = set_distance_start(roll_periods(PeriodState({}, {}), datetime(2026, 11, 18, 9), start), "month", 10.0)
-    # Not seen again until February: the whole difference since the correction is one rollover.
-    st = roll_periods(st, datetime(2027, 2, 3, 9), {"odometer": 2300.0, "distance": 2300.0})
+    # Not seen again until December: the whole difference since the correction is one rollover.
+    st = roll_periods(st, datetime(2026, 12, 3, 9), {"odometer": 2300.0, "distance": 2300.0})
     assert st.previous["month"] == {"odometer": 1100.0, "distance": 2290.0}
     assert st.snapshots["month"].values["distance"] == 2300.0

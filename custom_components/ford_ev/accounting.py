@@ -102,11 +102,11 @@ def consume_value(value: float, energy_before_kwh: float, used_kwh: float) -> tu
     """Cost of used_kwh taken from a battery that held energy_before_kwh worth value.
 
     The battery is priced as one pool: every kWh in it costs the same, the average of what was
-    paid for the energy charged into it. Returns (cost, remaining value); the value never goes
-    below zero.
+    paid for the energy charged into it. Returns (cost, remaining value). Energy charged at a
+    negative price gives the pool a negative value, which is passed on the same way.
     """
-    if value <= 0 or used_kwh <= 0:
-        return 0.0, max(value, 0.0)
+    if value == 0 or used_kwh <= 0:
+        return 0.0, value
     share = 1.0 if energy_before_kwh <= 0 else min(used_kwh / energy_before_kwh, 1.0)
     cost = value * share
     return cost, value - cost

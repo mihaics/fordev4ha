@@ -47,6 +47,9 @@ class ChargingSession:
     # The charger counter was read in this session, and how often it started again from zero.
     counter_seen: bool = False
     counter_restarts: int = 0
+    # The counter's first change in this session went up from the value an earlier run left: if
+    # its start from zero was missed, that value is what the counter did not report.
+    counter_missed_kwh: float = 0.0
 
 
 @dataclass
@@ -58,6 +61,9 @@ class EngineState:
     charger_energy: float = 0.0
     charger_energy_home: float = 0.0
     charger_energy_solar: float = 0.0
+    # Saved by the solar energy, at the price difference when it was charged. None in state stored
+    # before 0.6.1 until the solar energy charged so far is valued.
+    solar_savings: float | None = 0.0
     charger_last_ts: float | None = None
     # cost is the total; it always equals cost_home + cost_public.
     cost: float = 0.0
@@ -129,6 +135,8 @@ class EngineState:
         if "cost_home" not in data:
             # Before 0.2.0 only charging at home was priced.
             st.cost_home = st.cost
+        if "solar_savings" not in data and st.charger_energy_solar > 0:
+            st.solar_savings = None
         st.soc =_build(SocAccountingState, data.get("soc") or {})
         st.model = _build(RangeModelState, data.get("model") or {})
         settings = _build(Settings, data.get("settings") or {})

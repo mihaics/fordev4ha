@@ -594,12 +594,10 @@ def _co2_savings_in(engine: FordEvEngine, period: str) -> float | None:
 
 
 def _solar_savings_in(engine: FordEvEngine, period: str | None) -> float | None:
-    """Solar energy charged, times what it saved per kWh against the home price."""
-    price = engine.price()
-    kwh = engine.state.charger_energy_solar if period is None else _in_period(engine, period, "charger_energy_solar")
-    if price is None or kwh is None:
-        return None
-    return kwh * max(price - engine.solar_price(), 0.0)
+    """What the solar energy charged saved against the home price, at the prices when it was charged."""
+    if period is None:
+        return engine.state.solar_savings
+    return _in_period(engine, period, "solar_savings")
 
 
 # ---------------------------------------------------------------------- descriptions
