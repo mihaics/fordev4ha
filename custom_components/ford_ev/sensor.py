@@ -308,11 +308,18 @@ def _battery_price_attrs(engine: FordEvEngine) -> dict[str, Any]:
     return {"battery_value": _round(engine.state.battery_value, 2)}
 
 
+def _battery_side_prices(engine: FordEvEngine) -> dict[str, float]:
+    """What a kWh that reaches the battery costs at each source: the charger's price, losses
+    included, over the charging efficiency. The model's consumption is the battery's side."""
+    efficiency = engine.charging_efficiency() or 1.0
+    return {k: v / efficiency for k, v in (engine.scenario_prices() or {}).items() if v is not None}
+
+
 def _energy_price(engine: FordEvEngine) -> float | None:
-    """Price of the energy the car drives on: what is in the battery, else the home price."""
+    """Price of a battery kWh the car drives on: what is in the battery, else the home price."""
     price = engine.battery_price()
     if price is None:
-        price = (engine.scenario_prices() or {}).get("home")
+        price = _battery_side_prices(engine).get("home")
     return price
 
 
@@ -324,7 +331,7 @@ def _model_cost(engine: FordEvEngine, temp: float | None) -> float | None:
 
 
 def _model_cost_attrs(engine: FordEvEngine) -> dict[str, Any]:
-    prices = {k: v for k, v in (engine.scenario_prices() or {}).items() if v is not None}
+    prices = _battery_side_prices(engine)
     battery = engine.battery_price()
     if battery is not None:
         prices["battery"] = battery

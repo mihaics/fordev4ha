@@ -254,12 +254,15 @@ def calibrate(
     session_start_soc_model: float | None,
     estimate_capacity: bool = True,
     end_deficit: float = 0.0,
+    efficiency: float = 1.0,
 ) -> tuple[RangeModelState, CalibrationResult]:
     """Refit the factors from the finished cycle and reset the model to full.
 
     estimate_capacity is False when the session's energy was itself derived from the state of
     charge. end_deficit is what the battery is short of full now: 0 at 100 %, more for a
     calibration at a lower charge target, where the car's state of charge says how much.
+    The cycle's charged energy is what reached the battery; session_kwh is the charger's, which
+    the capacity estimate keeps and the session's start converts with the charging efficiency.
     Energy used = charged - (deficit at the start of the cycle) + (deficit now); the energy used
     while parked is left out, the model predicts only driving.
     """
@@ -292,7 +295,7 @@ def calibrate(
     soc_start_charger = None
     if session_kwh is not None and session_kwh > 0:
         # The session ended end_deficit short of full.
-        soc_start_charger = 100 - (session_kwh + end_deficit) / capacity_kwh * 100
+        soc_start_charger = 100 - (session_kwh * efficiency + end_deficit) / capacity_kwh * 100
 
     result = CalibrationResult(
         valid=valid,

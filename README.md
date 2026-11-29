@@ -136,7 +136,7 @@ The charging cost of a week says what you paid that week, not what your driving 
 
 Everything paid is either used or still in the battery, so over a long time the driving cost equals the charging cost.
 
-- **Model cost per 100 km** multiplies the range model's consumption by a price. Its table shows every outside temperature at the home, solar and public price and at the battery energy price.
+- **Model cost per 100 km** multiplies the range model's consumption by a price. Its table shows every outside temperature at the home, solar and public price and at the battery energy price. The model's consumption is energy taken from the battery, so the home, solar and public prices are per kWh that reaches the battery: losses included and divided by the measured charging efficiency.
 - **Measured consumption** collects finished trips in 5 °C bands of outside temperature. A band is shown from 20 km on: the car reports its state of charge in whole percent, so a single short trip is too coarse.
 - When cost tracking starts, the energy already in the battery is valued at the average you paid so far, or at the home price without a charging history. Charges added with **Add a past charge** do not change it.
 
@@ -274,8 +274,8 @@ The car estimates its own range from its own state of charge. On LFP batteries t
    - the distance;
    - the outside temperature: cold makes driving cost more;
    - and, when climate is on, how long heating or cooling ran to hold your setpoint.
-2. **Energy in.** Energy delivered by the charger is added to the model battery. If the car does not report charger energy for a session, the session's state-of-charge rise is used instead.
-3. **Calibration at 100 %.** When the car stays at 100 % for five minutes, the battery is known to be full. The energy charged since the previous 100 % is then exactly what the car used in that cycle; the energy used while parked is left out, because the model predicts driving. The model:
+2. **Energy in.** The energy that reached the battery is added to the model battery: what the charger reports, times the charging efficiency measured so far (100 % until a session has measured it). If the car does not report charger energy for a session, the session's state-of-charge rise is used instead.
+3. **Calibration at 100 %.** When the car stays at 100 % for five minutes, the battery is known to be full. The energy that reached the battery since the previous 100 % is then exactly what the car used in that cycle; the energy used while parked is left out, because the model predicts driving. The model:
    - compares that with what it predicted;
    - refits two factors, one for driving and one for climate, by weighted least squares over recent cycles, with older cycles counting less;
    - resets the model battery to full.
@@ -366,10 +366,10 @@ Entity IDs follow the pattern `<platform>.ev_<entity name>`, for example `sensor
 - These FordConnect Query entities must be enabled: state of charge, odometer, ignition status, charge status (`evccstatus`) and the device tracker.
 
 **Energy charged stays at 0:**
-- Some vehicles or regions do not report charger energy. The integration then uses each session's state-of-charge rise instead, so the cost and the range model still work.
+- Some vehicles or regions do not report charger energy. The integration then uses each session's state-of-charge rise instead, divided by the measured charging efficiency for the charger's energy and its cost, so the cost and the range model still work. A rise the car reports while plugged in, before its plug status says charging, belongs to the session that follows.
 
 **Energy charged is higher than the car's app shows:**
-- The car's charger counter restarts when charging pauses and resumes within one session, and the app shows only the last run. When the counter restarted in a session and the session's state-of-charge rise is more than 1.5 % of the battery above what the counter reported, the integration adds the difference. The session's `estimated_kwh` attribute says how much of it was added this way.
+- The car's charger counter restarts when charging pauses and resumes within one session, and the app shows only the last run. When the counter restarted in a session and the session's state-of-charge rise, divided by the measured charging efficiency, is more than 1.5 % of the battery above what the counter reported, the integration adds the difference. The session's `estimated_kwh` attribute says how much of it was added this way.
 - The first reading after installation is only a baseline and is not counted.
 
 **The model says "Not calibrated yet":** charge to 100 % once and leave the car plugged in until it has reported 100 % for five minutes.

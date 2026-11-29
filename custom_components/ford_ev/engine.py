@@ -143,6 +143,8 @@ class FordEvEngine(PricingMixin):
         # The last change of the charger counter while no session was open, with the totals
         # before it; not persisted.
         self._free_step: dict[str, Any] | None = None
+        # The state of charge before it began to rise while plugged in, with no session open yet.
+        self._pre_session: dict[str, Any] | None = None
         # Amounts owed by the counter step being booked, while no session is open.
         self._owed_now: list[tuple[str, dict[str, float]]] | None = None
         # Window over which the charging power is measured: its start and the energy since.
@@ -378,6 +380,10 @@ class FordEvEngine(PricingMixin):
         if session is not None and session.home_known:
             return session.home
         return self.is_home()
+
+    def _efficiency(self) -> float:
+        """Charging efficiency for converting between charger and battery energy: 100 % until measured."""
+        return self.charging_efficiency() or 1.0
 
     def charging_efficiency(self) -> float | None:
         """Share of the charger's energy that reached the battery, over the measured sessions."""
@@ -638,6 +644,11 @@ class FordEvEngine(PricingMixin):
         after = self.state.soc
         if after.energy_added > before.energy_added:
             self._downtime_charged()
+            if self.state.session is None and self._pre_session is None:
+                # Charging, but the session is not open yet: the car may report the plug status later.
+                self._pre_session = {"added": before.energy_added, "soc": before.last_soc}
+        elif after.last_soc is not None and before.last_soc is not None and after.last_soc < before.last_soc:
+            self._pre_session = None
         used = after.energy_used - before.energy_used
         if used > 0:
             self._on_energy_used(used, before)
@@ -1060,7 +1071,8 @@ class FordEvEngine(PricingMixin):
         st.charger_energy += kwh
         if dc and st.session is not None:
             st.session.dc_kwh += kwh
-        st.model = add_charge(st.model, kwh, self.capacity_kwh)
+        # The model battery, like the capacity, is the battery's side: what reached it.
+        st.model = add_charge(st.model, kwh * self._efficiency(), self.capacity_kwh)
         if self._charging_at_home():
             price, solar_price = self.price(), self.known_solar_price()
             priced = price_charge(kwh, self.loss_pct(dc), price or 0.0, solar_kwh, solar_price or 0.0)
@@ -1299,6 +1311,8 @@ class FordEvEngine(PricingMixin):
 
     def _on_evcc(self, prev: str | None, new: str) -> None:
         st = self.state
+        if new == "A":
+            self._pre_session = None
         if prev is None:
             # First valid value since start: reconcile a session left open while stopped.
             self._recover_session()
@@ -1357,6 +1371,13 @@ class FordEvEngine(PricingMixin):
         if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S and step["late"] > 0:
             # That first step was taken for the last session reported late: it is this session's.
             self._add_charger_energy(step["late"], step["dc"])
+        pre, self._pre_session = self._pre_session, None
+        if pre is not None and pre["added"] < session.added_at_start:
+            # The state of charge rose while plugged in before the plug status said charging: the
+            # charge had begun, its rise is this session's.
+            session.added_at_start = pre["added"]
+            if pre["soc"] is not None:
+                session.start_soc = pre["soc"]
         self._solar_reset(st.session.start_ts)
         self.charging_power_kw = None
         self.emit("charging", "session_started", {"start_soc": st.session.start_soc, "location": self._location()})
@@ -1413,9 +1434,11 @@ class FordEvEngine(PricingMixin):
         if session is None:
             return
         counted = st.charger_energy - session.charger_at_start
-        added = st.soc.energy_added - session.added_at_start
+        # The state of charge says what reached the battery; the charger reported that much more.
+        efficiency = self._efficiency()
+        added = (st.soc.energy_added - session.added_at_start) / efficiency
         has_counter = counted - session.fallback_kwh > 0
-        tolerance = RECONCILE_TOLERANCE_POINTS / 100 * self.capacity_kwh if has_counter else 0.0
+        tolerance = RECONCILE_TOLERANCE_POINTS / 100 * self.capacity_kwh / efficiency if has_counter else 0.0
         missing = added - counted
         if has_counter and not session.counter_restarts:
             if session.counter_missed_kwh <= tolerance:
@@ -1976,6 +1999,7 @@ class FordEvEngine(PricingMixin):
             start_soc_model,
             estimate_capacity=not from_soc,
             end_deficit=end_deficit,
+            efficiency=self._efficiency(),
         )
         factors = (
             f"Drive x{result.a:.2f}, climate x{result.b:.2f}." if result.valid else f"Not used (ratio {result.ratio:.2f})."
