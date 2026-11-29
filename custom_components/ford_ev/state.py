@@ -80,10 +80,10 @@ class EngineState:
     # session start), kept across a restart; the time Home Assistant was stopped counts nothing.
     solar_start_ts: float | None = None
     solar_kwh: float = 0.0
-    # The same surplus as seconds at each power level (kW, 0.1 kW steps): energy charged at a steady
-    # power over the step uses at most that power of it at any time. None in state stored before
-    # 0.6.8 until it is derived from solar_kwh.
-    solar_profile: dict[str, float] | None = field(default_factory=dict)
+    # The same surplus per power level (kW, 0.1 kW steps) as [seconds, kWh]: energy charged at a
+    # steady power over the step uses at most that power of it at any time. None in state stored
+    # before 0.6.8 until it is derived from solar_kwh.
+    solar_profile: dict[str, list[float]] | None = field(default_factory=dict)
     # cost is the total; it always equals cost_home + cost_public.
     cost: float = 0.0
     cost_home: float = 0.0
@@ -216,8 +216,7 @@ class EngineState:
         st.speed_bins = {str(k): dict(v) for k, v in (data.get("speed_bins") or {}).items()}
         st.trips = [dict(t) for t in data.get("trips") or []]
         st.unpriced = _unpriced(data.get("unpriced"))
-        profile = data.get("solar_profile")
-        st.solar_profile = {str(k): float(v) for k, v in profile.items()} if isinstance(profile, dict) else None
+        st.solar_profile = _solar_profile(data.get("solar_profile"), st.solar_kwh)
         if "capacity_estimate" not in data:
             st.capacity_estimate = (st.model.last_result or {}).get("capacity_estimate_kwh")
         st.capacity_estimates = [float(v) for v in data.get("capacity_estimates") or []]
@@ -229,6 +228,21 @@ class EngineState:
         st.trip_start_pos = list(data["trip_start_pos"]) if data.get("trip_start_pos") else None
         st.trip_via = [list(p) for p in data.get("trip_via") or []]
         return st
+
+
+def _solar_profile(raw: Any, solar_kwh: float) -> dict[str, list[float]] | None:
+    if not isinstance(raw, dict):
+        return None
+    if raw and all(isinstance(v, int | float) for v in raw.values()):
+        # 0.6.8 kept seconds only, at levels rounded to 0.1 kW: their energy, scaled to the exact sum.
+        rounded = sum(float(level) * float(s) / 3600 for level, s in raw.items())
+        share = solar_kwh / rounded if rounded > 0 else 0.0
+        return {str(level): [float(s), float(level) * float(s) / 3600 * share] for level, s in raw.items()}
+    return {
+        str(level): [float(value[0]), float(value[1])]
+        for level, value in raw.items()
+        if isinstance(value, list | tuple) and len(value) == 2
+    }
 
 
 def _unpriced(raw: Any) -> list[dict[str, Any]]:

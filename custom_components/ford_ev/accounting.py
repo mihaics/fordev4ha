@@ -87,17 +87,21 @@ def solar_level(kw: float) -> str:
     return f"{round(max(kw, 0.0) / SOLAR_LEVEL_KW) * SOLAR_LEVEL_KW:.1f}"
 
 
-def solar_at_power(profile: dict[str, float], seconds: float, billed_kwh: float) -> float:
+def solar_at_power(profile: dict[str, list[float]], seconds: float, billed_kwh: float) -> float:
     """Solar part of billed_kwh charged at a steady power over `seconds`.
 
-    The surplus is given as seconds at each power level. At any moment the car takes at most its
-    own power from it, so a surplus above that power is not used, and a cloud leaves a part of the
-    energy to the grid even when the surplus over the whole time would cover it.
+    The surplus is given per power level as [seconds, kWh]; the level's own power is its kWh over
+    its seconds, so a surplus that stays below the car's power counts in full. At any moment the
+    car takes at most its own power from it: a surplus above that power is not used, and a cloud
+    leaves a part of the energy to the grid even when the surplus over the whole time would cover it.
     """
     if billed_kwh <= 0 or seconds <= 0:
         return 0.0
     power = billed_kwh / (seconds / 3600)
-    used = sum(min(power, float(level)) * s for level, s in profile.items()) / 3600
+    used = 0.0
+    for level_s, level_kwh in profile.values():
+        if level_s > 0:
+            used += min(power * level_s / 3600, level_kwh)
     return min(used, billed_kwh)
 
 

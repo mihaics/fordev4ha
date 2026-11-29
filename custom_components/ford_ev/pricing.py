@@ -189,8 +189,9 @@ class PricingMixin:
         self.state.solar_kwh += self._solar_kw * seconds / 3600
         if seconds > 0:
             profile = self.state.solar_profile if self.state.solar_profile is not None else {}
-            level = solar_level(self._solar_kw)
-            profile[level] = profile.get(level, 0.0) + seconds
+            entry = profile.setdefault(solar_level(self._solar_kw), [0.0, 0.0])
+            entry[0] += seconds
+            entry[1] += self._solar_kw * seconds / 3600
             self.state.solar_profile = profile
         self._solar_last_ts = now_ts
 
@@ -202,7 +203,8 @@ class PricingMixin:
         if st.solar_profile is None:
             # Stored before 0.6.8: only the energy is known, spread evenly over the step so far.
             seconds = max(now_ts - st.solar_start_ts, 0.0)
-            st.solar_profile = {solar_level(st.solar_kwh / (seconds / 3600)): seconds} if seconds > 0 and st.solar_kwh > 0 else {}
+            kw = st.solar_kwh / (seconds / 3600) if seconds > 0 else 0.0
+            st.solar_profile = {solar_level(kw): [seconds, st.solar_kwh]} if kw > 0 else {}
         self._solar_last_ts = now_ts
         self._solar_kw = self.solar_surplus_kw() or 0.0
 
@@ -214,7 +216,7 @@ class PricingMixin:
         if before > 0 and st.solar_profile:
             # The surplus left, at the same power levels.
             share = st.solar_kwh / before
-            st.solar_profile = {level: s * share for level, s in st.solar_profile.items()}
+            st.solar_profile = {level: [s * share, kwh * share] for level, (s, kwh) in st.solar_profile.items()}
 
     @callback
     def _on_solar_change(self, _event: Event[EventStateChangedData]) -> None:
@@ -231,8 +233,8 @@ class PricingMixin:
 
     def _solar_window(
         self, since: float | None, now_ts: float, capped: bool = True
-    ) -> tuple[float, dict[str, float], float]:
-        """Solar surplus since `since`: its energy, its seconds at each power level, and the time.
+    ) -> tuple[float, dict[str, list[float]], float]:
+        """Solar surplus since `since`: its energy, its [seconds, kWh] at each power level, and the time.
 
         Capped, at most SOLAR_WINDOW_MAX_S of it, all three scaled alike.
         """
@@ -243,8 +245,8 @@ class PricingMixin:
             # Not followed over the whole step (a restart): the power now, for the step.
             seconds = min(elapsed, SOLAR_WINDOW_MAX_S)
             kw = self.solar_surplus_kw() or 0.0
-            return kw * seconds / 3600, {solar_level(kw): seconds}, seconds
+            return kw * seconds / 3600, {solar_level(kw): [seconds, kw * seconds / 3600]}, seconds
         self._solar_flush(now_ts)
         share = min(1.0, SOLAR_WINDOW_MAX_S / elapsed) if capped else 1.0
-        profile = {level: s * share for level, s in (self.state.solar_profile or {}).items()}
+        profile = {level: [s * share, kwh * share] for level, (s, kwh) in (self.state.solar_profile or {}).items()}
         return self.state.solar_kwh * share, profile, elapsed * share

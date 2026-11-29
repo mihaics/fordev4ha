@@ -127,6 +127,20 @@ async def test_regeneration_used_within_the_drive(hass, fcq, freezer):
     assert (st.soc.regen_credit, st.regen_kwh) == (0, 0)
 
 
+async def test_regeneration_used_while_parked(hass, fcq, freezer):
+    entry = await async_setup_ford_ev(hass, fcq, options={"price_fixed": 0.30})
+    await fcq.set("soc", "60")
+    st = engine_of(entry).state
+    used_before, cost_before = st.soc.energy_used, st.driving_cost
+    await close_drive(hass, freezer, fcq, 30, "1020", "50", "54")
+    await advance(hass, freezer, 7200)
+    await fcq.set("soc", "52")  # used while parked, covered by the drive's regeneration
+    assert st.parked_energy == pytest.approx(1.2)
+    assert st.last_trip["kwh"] + st.parked_energy + st.regen_kwh == pytest.approx(st.soc.energy_used - used_before)
+    assert st.last_trip["cost"] + st.parked_cost + st.regen_cost == pytest.approx(st.driving_cost - cost_before)
+    assert st.regen_kwh == pytest.approx(1.2)  # two points of the credit are left
+
+
 async def test_rise_while_parked_stays_a_plain_credit(hass, fcq, freezer):
     entry = await async_setup_ford_ev(hass, fcq)
     await advance(hass, freezer, 7200)
@@ -145,10 +159,24 @@ async def test_rise_while_parked_stays_a_plain_credit(hass, fcq, freezer):
 
 
 def test_steady_power_takes_only_its_own_power_from_the_surplus():
-    profile = {"6.0": 300.0, "0.0": 300.0}
+    profile = {"6.0": [300.0, 0.5], "0.0": [300.0, 0.0]}
     assert accounting.solar_at_power(profile, 600, 0.5) == pytest.approx(0.25)
-    assert accounting.solar_at_power({"2.0": 600.0}, 600, 0.5) == pytest.approx(1 / 3)
+    assert accounting.solar_at_power({"2.0": [600.0, 1 / 3]}, 600, 0.5) == pytest.approx(1 / 3)
     assert accounting.solar_at_power(profile, 600, 0.0) == 0.0
+
+
+async def test_surplus_below_the_charging_power_counts_in_full(hass, fcq, freezer):
+    hass.states.async_set("sensor.pv", "550", {"unit_of_measurement": "W"})  # 0.25 kW above the base load
+    entry = await async_setup_ford_ev(
+        hass, fcq, options={"price_fixed": 0.30, "ac_loss_pct": 0, "solar_power_entity": "sensor.pv"}
+    )
+    await fcq.set("elvehcharging", "CHARGING", {"chargerEnergyOutput": 0.0, **AC})
+    await advance(hass, freezer, 600)
+    await fcq.set("evccstatus", "C")
+    await advance(hass, freezer, 600)
+    await fcq.set("elvehcharging", "CHARGING", {"chargerEnergyOutput": 0.5, **AC})  # 3 kW for 10 min
+    # Not rounded to a level of 0.2 or 0.3 kW: exactly the surplus.
+    assert engine_of(entry).state.charger_energy_solar == pytest.approx(0.25 / 6)
 
 
 async def test_a_cloud_within_a_counter_step(hass, fcq, freezer):
@@ -180,4 +208,9 @@ async def test_surplus_of_a_step_stored_before_its_levels(hass, fcq, freezer, ha
     _store(hass_storage, "sp", data)
     hass.states.async_set("sensor.pv", "300", {"unit_of_measurement": "W"})
     entry = await async_setup_ford_ev(hass, fcq, options={"solar_power_entity": "sensor.pv"}, entry_id="sp")
-    assert engine_of(entry).state.solar_profile == {"1.5": pytest.approx(3600.0)}
+    assert engine_of(entry).state.solar_profile == {"1.5": [pytest.approx(3600.0), pytest.approx(1.5)]}
+
+
+def test_levels_stored_by_0_6_8_take_the_exact_energy():
+    st = EngineState.from_dict({"solar_kwh": 0.000233, "solar_profile": {"0.3": 3.3166}})
+    assert st.solar_profile == {"0.3": [pytest.approx(3.3166), pytest.approx(0.000233)]}
