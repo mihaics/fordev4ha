@@ -170,12 +170,13 @@ export function tripsGeoJson(trips, selected, label = () => "") {
 // ------------------------------------------------------------------ figures
 
 // Sums over the trips. Energy and cost only over the trips that have them, with how many those are.
+// Driving time from each trip's start and end, rounded once: a trip's whole minutes are rounded down.
 export function totals(trips) {
   const t = { n: trips.length, km: 0, min: 0, minN: 0, kwh: 0, kwhN: 0, kwhKm: 0, cost: 0, costN: 0 };
   for (const trip of trips) {
     t.km += trip.km || 0;
     if (trip.min != null) {
-      t.min += trip.min;
+      t.min += trip.start != null && trip.end != null ? (trip.end - trip.start) / 60 : trip.min;
       t.minN++;
     }
     if (trip.kwh != null) {
@@ -189,6 +190,7 @@ export function totals(trips) {
     }
   }
   t.kwh100 = t.kwhKm >= 1 ? (t.kwh / t.kwhKm) * 100 : null;
+  t.min = Math.round(t.min);
   return t;
 }
 

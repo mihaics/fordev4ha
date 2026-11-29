@@ -152,3 +152,10 @@ test("trips as GeoJSON in longitude, latitude order", () => {
   assert.deepEqual(kinds, [["via", true], ["start", true], ["end", true], ["end", false]]);
   assert.equal(data.features.length, 5);
 });
+
+test("driving time sums the trips' elapsed time, rounded once", () => {
+  // 40 trips of 8 min 30 s: each is logged as 8 whole minutes.
+  const trips = Array.from({ length: 40 }, (_, i) => trip(ts(2026, 11, 2 + (i % 20), 8 + Math.floor(i / 20)), 8.5, 5, { min: 8 }));
+  assert.equal(totals(trips).min, 340);
+  assert.equal(totals([trip(ts(2026, 11, 28, 8), 30, 10, { start: null })]).min, 30);
+});

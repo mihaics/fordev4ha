@@ -228,3 +228,36 @@ async def test_surplus_up_to_a_shutdown_is_kept(hass, fcq, freezer, hass_storage
     hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
     await hass.async_block_till_done()
     assert hass_storage[f"ford_ev.{entry.entry_id}"]["data"]["solar_kwh"] == pytest.approx(0.5)
+
+
+# ---------------------------------------------------------------------- regeneration of a drive reconciled late
+
+
+async def test_late_odometer_keeps_the_drives_regeneration(hass, fcq, freezer):
+    entry = await async_setup_ford_ev(hass, fcq)
+    await fcq.set("soc", "60")
+    await fcq.set("ignitionstatus", "ON")
+    await advance(hass, freezer, 1800)
+    await fcq.set("soc", "50")  # a climb
+    await fcq.set("soc", "54")  # and the descent
+    await fcq.set("ignitionstatus", "OFF")  # the odometer has not moved yet
+    await advance(hass, freezer, 121)
+    await fcq.set("odometer", "1020")
+    st = engine_of(entry).state
+    assert (st.last_trip["kwh"], st.last_trip["kwh100"]) == (pytest.approx(3.6), pytest.approx(18.0))
+    await close_drive(hass, freezer, fcq, 15, "1040", "50")
+    assert [t["kwh"] for t in st.trips] == [pytest.approx(3.6), pytest.approx(2.4)]
+    assert (st.parked_energy, st.regen_kwh, st.soc.regen_credit) == (pytest.approx(0), pytest.approx(0), 0)
+
+
+async def test_late_odometer_keeps_regeneration_reported_late(hass, fcq, freezer):
+    entry = await async_setup_ford_ev(hass, fcq)
+    await fcq.set("soc", "60")
+    await fcq.set("ignitionstatus", "ON")
+    await advance(hass, freezer, 1800)
+    await fcq.set("soc", "50")
+    await fcq.set("ignitionstatus", "OFF")
+    await advance(hass, freezer, 121)
+    await fcq.set("soc", "54")  # the descent, reported after the close
+    await fcq.set("odometer", "1020")
+    assert engine_of(entry).state.last_trip["kwh"] == pytest.approx(3.6)

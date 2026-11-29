@@ -798,12 +798,17 @@ class FordEvEngine(PricingMixin):
             # Taken off the trip when it is closed, for what the credit still holds then.
             st.trip_regen += points
             return
-        if self._last_valid.get("ignitionstatus") != "OFF" or st.pending_trip_end_ts is not None:
+        ignition = self._last_valid.get("ignitionstatus")
+        downtime = st.provisional_trip is not None and st.provisional_trip.get("downtime")
+        if (ignition != "OFF" and not (ignition is None and downtime)) or st.pending_trip_end_ts is not None:
             return
         target = self._late_target()
-        if target is not None and target[0] == "provisional" and target[1].get("downtime"):
-            # A rise just after a restart: the car was driven (downhill) or charged meanwhile.
-            target[1]["booked"] = True
+        if target is not None and target[0] == "provisional":
+            # Regeneration of the drive closed without distance, reported late: taken off it if it
+            # becomes a trip. After a restart: the car was driven (downhill) or charged meanwhile.
+            target[1]["regen"] = target[1].get("regen", 0.0) + points
+            if target[1].get("downtime"):
+                target[1]["booked"] = True
         if target is None or target[0] != "trip" or target[1].get("kwh") is None:
             return
         last = target[1]
@@ -870,6 +875,14 @@ class FordEvEngine(PricingMixin):
             if booked_kwh:
                 booked_day = dt_util.as_local(dt_util.utc_from_timestamp(p["end_ts"])).date()
                 self._shift_periods(booked_day, {"parked_energy": -booked_kwh, "parked_cost": -booked_cost})
+        # The drive's regeneration still in the credit is its own, as at the close of a trip.
+        own = min(p.get("regen", 0.0), st.soc.regen_credit) / 100 * self.capacity_kwh
+        if own > 0 and kwh is not None:
+            value = self._regen_value(own, kwh, cost)
+            kwh -= own
+            cost = cost - value if cost is not None else None
+            st.regen_kwh += own
+            st.regen_cost += value
         end_soc = p["end_soc"] if p.get("end_soc") is not None else self.current_soc()
         end_pos = p["end_pos"] if p.get("end_pos") is not None else position_of(self.fcq_state("tracker"))
         before = replace(st.model, trip_start_ts=p["start_ts"], trip_start_temp=p["start_temp"])
@@ -1792,6 +1805,8 @@ class FordEvEngine(PricingMixin):
                     "cost": cost,
                     "late_kwh": 0.0,
                     "late_cost": 0.0,
+                    # Its regeneration the credit still holds (points): taken off when it becomes a trip.
+                    "regen": min(st.soc.regen_credit, regen),
                     "start_pos": start_pos,
                     "start_soc": start_soc,
                     "via": via,
