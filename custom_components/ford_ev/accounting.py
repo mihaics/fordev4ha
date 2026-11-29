@@ -79,6 +79,28 @@ def price_charge(
     return ChargeCost(billed, solar, (billed - solar) * price + solar * solar_price)
 
 
+SOLAR_LEVEL_KW = 0.1
+
+
+def solar_level(kw: float) -> str:
+    """Key of a surplus power level, in SOLAR_LEVEL_KW steps."""
+    return f"{round(max(kw, 0.0) / SOLAR_LEVEL_KW) * SOLAR_LEVEL_KW:.1f}"
+
+
+def solar_at_power(profile: dict[str, float], seconds: float, billed_kwh: float) -> float:
+    """Solar part of billed_kwh charged at a steady power over `seconds`.
+
+    The surplus is given as seconds at each power level. At any moment the car takes at most its
+    own power from it, so a surplus above that power is not used, and a cloud leaves a part of the
+    energy to the grid even when the surplus over the whole time would cover it.
+    """
+    if billed_kwh <= 0 or seconds <= 0:
+        return 0.0
+    power = billed_kwh / (seconds / 3600)
+    used = sum(min(power, float(level)) * s for level, s in profile.items()) / 3600
+    return min(used, billed_kwh)
+
+
 def charger_increment(last_reading: float | None, reading: float) -> float:
     """kWh to add for a new chargerEnergyOutput reading.
 

@@ -13,6 +13,7 @@ from homeassistant.core import Event, EventStateChangedData, HomeAssistant, call
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import PowerConverter
 
+from .accounting import solar_level
 from .const import (
     CONF_AC_LOSS_PCT,
     CONF_BASE_LOAD_W,
@@ -178,13 +179,42 @@ class PricingMixin:
     def _solar_reset(self, now_ts: float) -> None:
         self.state.solar_start_ts = self._solar_last_ts = now_ts
         self.state.solar_kwh = 0.0
+        self.state.solar_profile = {}
         self._solar_kw = self.solar_surplus_kw() or 0.0
 
     def _solar_flush(self, now_ts: float) -> None:
         if self.state.solar_start_ts is None:
             return
-        self.state.solar_kwh += self._solar_kw * max(now_ts - self._solar_last_ts, 0.0) / 3600
+        seconds = max(now_ts - self._solar_last_ts, 0.0)
+        self.state.solar_kwh += self._solar_kw * seconds / 3600
+        if seconds > 0:
+            profile = self.state.solar_profile if self.state.solar_profile is not None else {}
+            level = solar_level(self._solar_kw)
+            profile[level] = profile.get(level, 0.0) + seconds
+            self.state.solar_profile = profile
         self._solar_last_ts = now_ts
+
+    def _solar_resume(self, now_ts: float) -> None:
+        """Go on adding up the solar surplus after a restart: the time stopped counts nothing."""
+        st = self.state
+        if st.solar_start_ts is None:
+            return
+        if st.solar_profile is None:
+            # Stored before 0.6.8: only the energy is known, spread evenly over the step so far.
+            seconds = max(now_ts - st.solar_start_ts, 0.0)
+            st.solar_profile = {solar_level(st.solar_kwh / (seconds / 3600)): seconds} if seconds > 0 and st.solar_kwh > 0 else {}
+        self._solar_last_ts = now_ts
+        self._solar_kw = self.solar_surplus_kw() or 0.0
+
+    def _solar_take(self, kwh: float) -> None:
+        """Solar energy of the step used by an estimate: the next counter step cannot use it again."""
+        st = self.state
+        before = st.solar_kwh
+        st.solar_kwh = max(before - kwh, 0.0)
+        if before > 0 and st.solar_profile:
+            # The surplus left, at the same power levels.
+            share = st.solar_kwh / before
+            st.solar_profile = {level: s * share for level, s in st.solar_profile.items()}
 
     @callback
     def _on_solar_change(self, _event: Event[EventStateChangedData]) -> None:
@@ -197,11 +227,24 @@ class PricingMixin:
 
         An estimate of a session's energy covers the whole time since `since`: not capped.
         """
+        return self._solar_window(since, now_ts, capped)[0]
+
+    def _solar_window(
+        self, since: float | None, now_ts: float, capped: bool = True
+    ) -> tuple[float, dict[str, float], float]:
+        """Solar surplus since `since`: its energy, its seconds at each power level, and the time.
+
+        Capped, at most SOLAR_WINDOW_MAX_S of it, all three scaled alike.
+        """
         if since is None or now_ts <= since or not self.config.get(CONF_SOLAR_POWER_ENTITY):
-            return 0.0
+            return 0.0, {}, 0.0
         elapsed = now_ts - since
         if self.state.solar_start_ts is None or abs(self.state.solar_start_ts - since) > 1.0:
             # Not followed over the whole step (a restart): the power now, for the step.
-            return (self.solar_surplus_kw() or 0.0) * min(elapsed, SOLAR_WINDOW_MAX_S) / 3600
+            seconds = min(elapsed, SOLAR_WINDOW_MAX_S)
+            kw = self.solar_surplus_kw() or 0.0
+            return kw * seconds / 3600, {solar_level(kw): seconds}, seconds
         self._solar_flush(now_ts)
-        return self.state.solar_kwh * (min(1.0, SOLAR_WINDOW_MAX_S / elapsed) if capped else 1.0)
+        share = min(1.0, SOLAR_WINDOW_MAX_S / elapsed) if capped else 1.0
+        profile = {level: s * share for level, s in (self.state.solar_profile or {}).items()}
+        return self.state.solar_kwh * share, profile, elapsed * share

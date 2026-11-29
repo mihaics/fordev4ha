@@ -114,7 +114,7 @@ Each kWh the car reports is priced with the prices in effect when it is counted.
 
 1. **Losses.** The billed energy is the reported energy plus the AC or DC losses, chosen by the charging type the car reports.
 2. **Location.** A charging session is billed in one place, where the car was when the session's first energy was counted: at home (the car's tracker is in the `home` zone) the electricity price applies; anywhere else, the public charging price.
-3. **Solar, at home only.** With a solar power sensor, the solar energy above the house base load since the previous reading, added up as the sensor changes, covers the billed energy first and is priced at the solar kWh price; the rest is priced at the electricity price.
+3. **Solar, at home only.** With a solar power sensor, the solar power above the house base load since the previous reading, followed as the sensor changes, covers the billed energy first and is priced at the solar kWh price; the rest is priced at the electricity price. The car is taken to charge at a steady power between two readings, so at any moment it uses at most that power of the surplus: a cloud within the step leaves part of the energy to the grid even when the surplus over the whole step would cover it.
 
 The result is an estimate: the car reports energy in 0.5 kWh steps, and a forecast sensor is not a meter. Use **Add a past charge** to correct it with an invoice amount.
 
@@ -203,6 +203,8 @@ The **Trips** view of the dashboard lists every trip the integration has seen, n
 - **Filter by place** and **CSV** download the trips shown.
 
 The car reports its position only while it is parked. A trip therefore has a start and an end position, and sometimes a stop on the way when the ignition was off for a moment; the road driven is not known. The map joins these points with a dashed line, and the distance is the odometer's. A route link is computed by the map service.
+
+A trip is closed two minutes after the ignition is switched off. The odometer can report the rest of the distance later: what it adds before the ignition is on again belongs to the trip, which is corrected. The trip's energy is its state-of-charge drop, net of the regeneration during it, also when the car reports the last value up to 30 minutes after the close. A drive that ends with more charge than it started with, downhill, shows negative energy.
 
 The map uses [OpenFreeMap](https://openfreemap.org) vector maps: the Liberty style, or Dark with a dark theme. **3D** tilts the map and shows buildings. Another OpenFreeMap style (`liberty`, `bright`, `positron`, `dark`, `fiord`) or a style URL of your own can be set with `map_style` in the card's YAML.
 

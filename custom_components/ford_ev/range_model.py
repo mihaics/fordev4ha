@@ -182,6 +182,24 @@ def account_trip(st: RangeModelState, trip: TripInput, capacity_kwh: float) -> R
     )
 
 
+def extend_trip(st: RangeModelState, odometer_km: float, temp_c: float, capacity_kwh: float) -> RangeModelState:
+    """Add distance the odometer reported after the last trip was accounted to that trip.
+
+    Only its driving part: the trip's time, and so its climate energy, is already counted.
+    """
+    if st.odo_accounted is None or odometer_km <= st.odo_accounted:
+        return st
+    km = odometer_km - st.odo_accounted
+    x1 = drive_kwh(km, temp_c)
+    return replace(
+        st,
+        odo_accounted=odometer_km,
+        model_energy=None if st.model_energy is None else max(st.model_energy - st.a * x1, -capacity_kwh),
+        cycle_x_drive=st.cycle_x_drive + x1,
+        cycle_km=st.cycle_km + km,
+    )
+
+
 def add_charge(st: RangeModelState, kwh: float, capacity_kwh: float) -> RangeModelState:
     """Add energy delivered by the charger to the model battery and the current cycle."""
     model_energy = None if st.model_energy is None else min(st.model_energy + kwh, capacity_kwh)
