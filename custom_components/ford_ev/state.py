@@ -55,6 +55,9 @@ class ChargingSession:
     fallback_open: float = 0.0
     # Solar surplus of the session that counted energy did not use, for an estimate.
     solar_unused: float = 0.0
+    # The charging type the car last reported in this session (True for DC); it clears it when
+    # unplugged. None until one is known.
+    dc: bool | None = None
 
 
 @dataclass
@@ -141,6 +144,9 @@ class EngineState:
     trip_via: list[list[float]] = field(default_factory=list)
     # End of the last logged trip while a late position may still correct where it ended.
     log_amend_end: float | None = None
+    # A drive closed without distance, its energy booked as parked: the odometer may report the
+    # distance late. Kept until the next ignition on.
+    provisional_trip: dict[str, Any] | None = None
 
     @classmethod
     def new(cls) -> EngineState:

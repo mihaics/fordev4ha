@@ -141,6 +141,9 @@ class FordEvEngine(PricingMixin):
         self._free_step: dict[str, Any] | None = None
         # Amounts owed by the counter step being booked, while no session is open.
         self._owed_now: list[tuple[str, dict[str, float]]] | None = None
+        # Window over which the charging power is measured: its start and the energy since.
+        self._power_since: float | None = None
+        self._power_kwh = 0.0
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -237,6 +240,7 @@ class FordEvEngine(PricingMixin):
         if odometer is not None:
             self.state.last_odometer_km = odometer
             self._roll()
+            self._reconcile_provisional(odometer)
         self.save()
         self.notify_listeners()
         await self.async_refresh_forecast()
@@ -252,7 +256,7 @@ class FordEvEngine(PricingMixin):
         charging = self.fcq_state("elvehcharging")
         reading = self._charger_reading(charging)
         if reading is not None and st.charger_last_reading is not None and reading != st.charger_last_reading:
-            self._on_charger(reading, self._is_dc(charging))
+            self._on_charger(reading, self._session_dc(charging))
         soc = state_number(self.fcq_state("soc"))
         if soc is not None and st.soc.last_soc is not None and soc != st.soc.last_soc:
             self._on_soc(soc)
@@ -438,6 +442,24 @@ class FordEvEngine(PricingMixin):
         return state is not None and "DC" in str(state.attributes.get("chargingType") or "").upper()
 
     @staticmethod
+    def _charging_type(state: State | None) -> bool | None:
+        """True for DC, False for AC, None when the car does not say (it clears it when unplugged)."""
+        kind = str(state.attributes.get("chargingType") or "").upper() if state is not None else ""
+        if "DC" in kind:
+            return True
+        if "AC" in kind:
+            return False
+        return None
+
+    def _session_dc(self, state: State | None) -> bool:
+        """DC as the car reports it now, else as it last did in the open session."""
+        dc = self._charging_type(state)
+        session = self.state.session
+        if dc is None and session is not None and session.dc is not None:
+            return session.dc
+        return bool(dc)
+
+    @staticmethod
     def _charger_reading(state: State | None) -> float | None:
         if not _valid(state):
             return None
@@ -479,9 +501,13 @@ class FordEvEngine(PricingMixin):
             if soc is not None:
                 self._on_soc(soc)
         elif key == "elvehcharging":
+            session = self.state.session
+            dc = self._charging_type(new_state)
+            if session is not None and dc is not None:
+                session.dc = dc
             reading = self._charger_reading(new_state)
             if reading is not None:
-                self._on_charger(reading, self._is_dc(new_state))
+                self._on_charger(reading, self._session_dc(new_state))
         elif key == "evccstatus" and _valid(new_state):
             self._on_evcc(prev, new_state.state)
         elif key == "ignitionstatus" and _valid(new_state):
@@ -503,6 +529,7 @@ class FordEvEngine(PricingMixin):
         # Roll first, so distance driven before a missed period boundary stays in that period.
         self._roll()
         self.state.last_odometer_km = odometer_km
+        self._reconcile_provisional(odometer_km)
         if self.state.pending_trip_end_ts is not None and self._trip_end_timer is None:
             # A trip was waiting for the odometer (FCQ not loaded yet after a restart).
             self._account_trip(self.state.pending_trip_end_ts)
@@ -544,7 +571,21 @@ class FordEvEngine(PricingMixin):
             # A trip is being closed: its energy is taken from the counters when it is accounted.
             return
         last = st.last_trip
-        if last and dt_util.utcnow().timestamp() - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S:
+        now_ts = dt_util.utcnow().timestamp()
+        provisional = st.provisional_trip
+        if (
+            provisional is not None
+            and now_ts - provisional["end_ts"] <= TRIP_LATE_ENERGY_S
+            and (not last or provisional["end_ts"] > float(last.get("end_ts") or 0.0))
+        ):
+            # Reported late for the drive closed without distance: parked unless its odometer catches up.
+            st.parked_energy += used
+            st.parked_cost += cost
+            self._take_parked(used)
+            provisional["late_kwh"] += used
+            provisional["late_cost"] += cost
+            return
+        if last and now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S:
             if last.get("kwh") is not None:
                 last["kwh"] += used
                 last["cost"] = (last.get("cost") or 0.0) + cost
@@ -568,6 +609,50 @@ class FordEvEngine(PricingMixin):
         st.parked_cost += cost
         self._take_parked(used)
 
+    def _reconcile_provisional(self, odometer: float) -> None:
+        """Make the drive closed without distance a trip, now that the odometer has caught up."""
+        st = self.state
+        p = st.provisional_trip
+        if p is None or st.model.trip_start_ts is not None or st.pending_trip_end_ts is not None:
+            return
+        if p.get("odo") is None or odometer - p["odo"] < MIN_TRIP_KM:
+            return
+        st.provisional_trip = None
+        # Its energy was booked as parked (and idle, for what was known at the close).
+        if p.get("kwh"):
+            st.idle_energy -= p["kwh"]
+            self._unpark(p["kwh"], p.get("cost") or 0.0)
+        if p["late_kwh"]:
+            self._unpark(p["late_kwh"], p["late_cost"])
+        kwh = None if p.get("kwh") is None and not p["late_kwh"] else (p.get("kwh") or 0.0) + p["late_kwh"]
+        cost = None if p.get("cost") is None and not p["late_kwh"] else (p.get("cost") or 0.0) + p["late_cost"]
+        before = replace(st.model, trip_start_ts=p["start_ts"], trip_start_temp=p["start_temp"])
+        st.model = account_trip(
+            before,
+            TripInput(
+                odometer_km=odometer,
+                start_ts=p["start_ts"],
+                end_ts=p["end_ts"],
+                start_temp_c=p["start_temp"],
+                end_temp_c=p["end_temp"] if p["end_temp"] is not None else FALLBACK_TEMP_C,
+                setpoint_c=p["setpoint"],
+                climate_on=p["climate_on"],
+            ),
+            self.capacity_kwh,
+        )
+        self._log_trip(before, p["odo"], odometer, p["end_ts"], p["end_temp"], kwh, cost,
+                       p["start_pos"], p["start_soc"], p["via"], p["end_soc"], p["end_pos"])
+        self.notify_listeners()
+
+    def _unpark(self, kwh: float, cost: float) -> None:
+        """Take energy booked as parked back out: it was a drive's."""
+        st = self.state
+        st.parked_energy -= kwh
+        st.parked_cost -= cost
+        model = st.model
+        energy = None if model.model_energy is None else min(model.model_energy + kwh, self.capacity_kwh)
+        st.model = replace(model, model_energy=energy, cycle_parked=model.cycle_parked - kwh)
+
     def _take_parked(self, kwh: float) -> None:
         """Energy used while parked: out of the model battery, and kept apart from driving in the cycle."""
         model = self.state.model
@@ -582,8 +667,16 @@ class FordEvEngine(PricingMixin):
             since = max(since or 0.0, st.session.start_ts)
         solar_kwh = self._solar_available(since, now_ts)
         increment = charger_increment(st.charger_last_reading, reading)
-        if st.session is not None and increment > 0 and since is not None and now_ts - since >= MIN_POWER_STEP_S:
-            self.charging_power_kw = increment / ((now_ts - since) / 3600)
+        if st.session is not None and increment > 0:
+            # Readings can come every minute, each a small step: add them up over at least
+            # MIN_POWER_STEP_S. After a restart the window starts at the last counter change.
+            start = self._power_since if self._power_since is not None else since
+            self._power_kwh += increment
+            if start is not None and now_ts - start >= MIN_POWER_STEP_S:
+                self.charging_power_kw = self._power_kwh / ((now_ts - start) / 3600)
+                self._power_since, self._power_kwh = now_ts, 0.0
+            else:
+                self._power_since = start
         session, last = st.session, st.charger_last_reading
         if session is not None:
             if last is None:
@@ -940,6 +1033,8 @@ class FordEvEngine(PricingMixin):
             home=self.is_home(),
             home_known=False,
         )
+        session.dc = self._charging_type(self.fcq_state("elvehcharging"))
+        self._power_since, self._power_kwh = now_ts, 0.0
         step, self._free_step = self._free_step, None
         # Counter energy from here on is this session's, not the last one reported late.
         st.late_estimate = 0.0
@@ -1034,7 +1129,7 @@ class FordEvEngine(PricingMixin):
             else:
                 tail = solar_at_end
             solar_before = st.charger_energy_solar
-            self._add_charger_energy(missing, self._is_dc(self.fcq_state("elvehcharging")), session.solar_unused + tail)
+            self._add_charger_energy(missing, self._session_dc(self.fcq_state("elvehcharging")), session.solar_unused + tail)
             used = st.charger_energy_solar - solar_before
             from_unused = min(used, session.solar_unused)
             session.solar_unused -= from_unused
@@ -1116,6 +1211,7 @@ class FordEvEngine(PricingMixin):
                 st.sessions_start_soc_sum += session.start_soc
                 st.sessions_start_soc_count += 1
         self.charging_power_kw = None
+        self._power_since, self._power_kwh = None, 0.0
         st.last_session = data
         st.session = None
         self.emit("charging", event_type, data)
@@ -1243,8 +1339,10 @@ class FordEvEngine(PricingMixin):
         st = self.state
         # prev is None for the first value after a restart: a trip may have started while stopped.
         if new != "OFF" and (prev == "OFF" or (prev is None and st.model.trip_start_ts is None)):
-            # The car moves again: a later position is no longer where the last logged trip ended.
+            # The car moves again: a later position is no longer where the last logged trip ended,
+            # and a later odometer reading is this drive's, not the one closed without distance.
             st.log_amend_end = None
+            st.provisional_trip = None
             if st.pending_trip_end_ts is not None and st.model.trip_start_ts is not None:
                 # Back on before the trip was closed (a short stop): the same trip goes on.
                 if self._trip_end_timer is not None:
@@ -1317,6 +1415,7 @@ class FordEvEngine(PricingMixin):
         start_pos, start_soc, via = st.trip_start_pos, st.trip_start_soc, st.trip_via
         st.trip_start_pos = st.trip_start_soc = None
         st.trip_via = []
+        end_pos, soc_end = position_of(self.fcq_state("tracker")), self.current_soc()
         if km is None or km < MIN_TRIP_KM:
             if kwh:
                 # Ignition on without driving, for example to warm the cabin.
@@ -1324,7 +1423,48 @@ class FordEvEngine(PricingMixin):
                 st.parked_energy += kwh
                 st.parked_cost += cost or 0.0
                 self._take_parked(kwh)
+            if km is not None:
+                # Or a drive whose odometer has not caught up yet: a later reading makes it a trip.
+                st.provisional_trip = {
+                    "start_ts": before.trip_start_ts,
+                    "start_temp": before.trip_start_temp,
+                    "end_ts": end_ts,
+                    "end_temp": end_temp,
+                    "odo": before.odo_accounted,
+                    "kwh": kwh,
+                    "cost": cost,
+                    "late_kwh": 0.0,
+                    "late_cost": 0.0,
+                    "start_pos": start_pos,
+                    "start_soc": start_soc,
+                    "via": via,
+                    "end_pos": end_pos,
+                    "end_soc": soc_end,
+                    "setpoint": st.settings.climate_setpoint,
+                    "climate_on": st.settings.climate_on,
+                }
             return
+        self._log_trip(before, before.odo_accounted, odometer, end_ts, end_temp, kwh, cost,
+                       start_pos, start_soc, via, soc_end, end_pos)
+
+    def _log_trip(
+        self,
+        before: RangeModelState,
+        odo_start: float | None,
+        odometer: float,
+        end_ts: float,
+        end_temp: float | None,
+        kwh: float | None,
+        cost: float | None,
+        start_pos: Position | None,
+        start_soc: float | None,
+        via: list[Any],
+        soc_end: float | None,
+        end_pos: Position | None,
+    ) -> None:
+        """Record a finished trip: bands, statistics, the last trip, the log and its event."""
+        st = self.state
+        km = odometer - (odo_start if odo_start is not None else odometer)
         start_ts = before.trip_start_ts
         hours = (end_ts - start_ts) / 3600 if start_ts is not None else None
         if hours is not None and not 0 < hours < MAX_TRIP_HOURS:
@@ -1385,12 +1525,12 @@ class FordEvEngine(PricingMixin):
                 temp=record["temperature"],
                 pred=round(predicted, 3),
                 soc_start=start_soc,
-                soc_end=self.current_soc(),
-                odo_start=before.odo_accounted,
+                soc_end=soc_end,
+                odo_start=odo_start,
                 odo_end=odometer,
                 start_pos=start_pos,
                 via=via,
-                end_pos=position_of(self.fcq_state("tracker")),
+                end_pos=end_pos,
             )
         )
         st.log_amend_end = end_ts
