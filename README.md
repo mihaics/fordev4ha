@@ -366,7 +366,7 @@ Entity IDs follow the pattern `<platform>.ev_<entity name>`, for example `sensor
 - These FordConnect Query entities must be enabled: state of charge, odometer, ignition status, charge status (`evccstatus`) and the device tracker.
 
 **Energy charged stays at 0:**
-- Some vehicles or regions do not report charger energy. The integration then uses each session's state-of-charge rise instead, divided by the measured charging efficiency for the charger's energy and its cost, so the cost and the range model still work. A rise the car reports while plugged in, before its plug status says charging, belongs to the session that follows.
+- Some vehicles or regions do not report charger energy. The integration then uses each session's state-of-charge rise instead, divided by the measured charging efficiency for the charger's energy and its cost, so the cost and the range model still work. A rise the car reports while plugged in, before its plug status says charging, belongs to the session that follows, also across a restart.
 
 **Energy charged is higher than the car's app shows:**
 - The car's charger counter restarts when charging pauses and resumes within one session, and the app shows only the last run. When the counter restarted in a session and the session's state-of-charge rise, divided by the measured charging efficiency, is more than 1.5 % of the battery above what the counter reported, the integration adds the difference. The session's `estimated_kwh` attribute says how much of it was added this way.

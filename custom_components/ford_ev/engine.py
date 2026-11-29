@@ -143,8 +143,6 @@ class FordEvEngine(PricingMixin):
         # The last change of the charger counter while no session was open, with the totals
         # before it; not persisted.
         self._free_step: dict[str, Any] | None = None
-        # The state of charge before it began to rise while plugged in, with no session open yet.
-        self._pre_session: dict[str, Any] | None = None
         # Amounts owed by the counter step being booked, while no session is open.
         self._owed_now: list[tuple[str, dict[str, float]]] | None = None
         # Window over which the charging power is measured: its start and the energy since.
@@ -644,11 +642,11 @@ class FordEvEngine(PricingMixin):
         after = self.state.soc
         if after.energy_added > before.energy_added:
             self._downtime_charged()
-            if self.state.session is None and self._pre_session is None:
+            if self.state.session is None and self.state.pre_session is None:
                 # Charging, but the session is not open yet: the car may report the plug status later.
-                self._pre_session = {"added": before.energy_added, "soc": before.last_soc}
+                self.state.pre_session = {"added": before.energy_added, "soc": before.last_soc}
         elif after.last_soc is not None and before.last_soc is not None and after.last_soc < before.last_soc:
-            self._pre_session = None
+            self.state.pre_session = None
         used = after.energy_used - before.energy_used
         if used > 0:
             self._on_energy_used(used, before)
@@ -1312,7 +1310,7 @@ class FordEvEngine(PricingMixin):
     def _on_evcc(self, prev: str | None, new: str) -> None:
         st = self.state
         if new == "A":
-            self._pre_session = None
+            self.state.pre_session = None
         if prev is None:
             # First valid value since start: reconcile a session left open while stopped.
             self._recover_session()
@@ -1371,7 +1369,7 @@ class FordEvEngine(PricingMixin):
         if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S and step["late"] > 0:
             # That first step was taken for the last session reported late: it is this session's.
             self._add_charger_energy(step["late"], step["dc"])
-        pre, self._pre_session = self._pre_session, None
+        pre, self.state.pre_session = self.state.pre_session, None
         if pre is not None and pre["added"] < session.added_at_start:
             # The state of charge rose while plugged in before the plug status said charging: the
             # charge had begun, its rise is this session's.

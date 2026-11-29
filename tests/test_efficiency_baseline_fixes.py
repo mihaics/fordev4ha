@@ -126,3 +126,19 @@ async def test_model_cost_prices_a_battery_kwh(hass, fcq, freezer):
     prices = state(hass, "model_cost_per_100km").attributes["prices_per_kwh"]
     # The model's consumption is taken from the battery: a battery kWh costs the charger's 1.1 kWh / 0.9.
     assert prices["home"] == pytest.approx(round(0.30 * 1.1 / 0.9, 3))
+
+
+async def test_first_rise_before_the_plug_status_across_a_restart(hass, fcq, freezer):
+    entry = await async_setup_ford_ev(hass, fcq, options=PRICES)
+    await fcq.set("evccstatus", "B")
+    await advance(hass, freezer, 3600)
+    await fcq.set("soc", "55")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await fcq.set("evccstatus", "C")
+    await advance(hass, freezer, 3600)
+    await fcq.set("soc", "80")
+    await unplug(hass, freezer, fcq)
+    st = engine_of(entry).state
+    assert (st.last_session["kwh"], st.last_session["start_soc"]) == (pytest.approx(18.0), 50)
