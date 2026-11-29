@@ -448,10 +448,8 @@ def _trip_attrs(engine: FordEvEngine) -> dict[str, Any]:
 
 
 def _measured_consumption(engine: FordEvEngine) -> float | None:
-    """Over every trip with measured energy: the temperature bands, and from the log the trips
-    without a temperature, which are in no band."""
-    unbanded = [r for r in engine.trip_log.records if r.get("temp") is None and r.get("kwh") is not None]
-    return measured_consumption(engine.state.temp_bins, unbanded)
+    """Over every trip with measured energy: the temperature bands and the trips without a temperature."""
+    return measured_consumption(engine.state.temp_bins, engine.state.trips_no_temp)
 
 
 def _charging_power(engine: FordEvEngine) -> float | None:
@@ -505,7 +503,7 @@ def _daily_km(engine: FordEvEngine) -> float | None:
         return None
     month_start, tracked_from = date.fromisoformat(month.start), date.fromisoformat(lifetime.start)
     previous = periods.previous.get("month")
-    if previous is None and tracked_from == month_start:
+    if previous is None and not lifetime.start_known:
         return None
     start = max(month_start, tracked_from)
     if previous is not None and "odometer" in previous and tracked_from < month_start:
@@ -542,7 +540,7 @@ def _month_projection_factor(engine: FordEvEngine) -> float | None:
     if month is None or lifetime is None:
         return None
     month_start, tracked_from = date.fromisoformat(month.start), date.fromisoformat(lifetime.start)
-    if "month" not in periods.previous and tracked_from == month_start:
+    if "month" not in periods.previous and not lifetime.start_known:
         return None
     start = dt_util.start_of_local_day(max(month_start, tracked_from))
     now = dt_util.now()

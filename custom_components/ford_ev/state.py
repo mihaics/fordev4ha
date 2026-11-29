@@ -7,7 +7,7 @@ from typing import Any
 
 from .accounting import SocAccountingState
 from .const import NOTIFY_DEFAULT_OFF, NOTIFY_KEYS
-from .periods import PeriodSnapshot, PeriodState, add_distance
+from .periods import LIFETIME, PeriodSnapshot, PeriodState, add_distance
 from .range_model import RangeModelState
 
 STORAGE_VERSION = 1
@@ -50,6 +50,11 @@ class ChargingSession:
     # The counter's first change in this session went up from the value an earlier run left: if
     # its start from zero was missed, that value is what the counter did not report.
     counter_missed_kwh: float = 0.0
+    # Part of fallback_kwh the counter has not reported yet: later counter steps of the session
+    # are set against it first, so the same energy is not counted twice.
+    fallback_open: float = 0.0
+    # Solar surplus of the session that counted energy did not use, for an estimate.
+    solar_unused: float = 0.0
 
 
 @dataclass
@@ -92,6 +97,9 @@ class EngineState:
     trip_cost_start: float | None = None
     last_trip: dict[str, Any] | None = None
     temp_bins: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Trips with measured energy but no outside temperature, in no band: km, kwh, cost. None in
+    # state stored before 0.6.4 until it is taken from the trip log.
+    trips_no_temp: dict[str, float] | None = field(default_factory=dict)
     speed_bins: dict[str, dict[str, float]] = field(default_factory=dict)
     # The last trips, oldest first: end_ts, km, kwh, min, speed, temp, pred (the model's kWh).
     trips: list[dict[str, Any]] = field(default_factory=list)
@@ -148,16 +156,29 @@ class EngineState:
         settings.notify = {**_default_notify(), **(settings.notify or {})}
         st.settings = settings
         periods = data.get("periods") or {}
+        raw_snapshots = periods.get("snapshots") or {}
         st.periods = add_distance(
             PeriodState(
-                snapshots={k: _build(PeriodSnapshot, v) for k, v in (periods.get("snapshots") or {}).items()},
+                snapshots={k: _build(PeriodSnapshot, v) for k, v in raw_snapshots.items()},
                 previous=dict(periods.get("previous") or {}),
             )
         )
+        lifetime, month = st.periods.snapshots.get(LIFETIME), st.periods.snapshots.get("month")
+        if (
+            lifetime is not None
+            and "start_known" not in raw_snapshots.get(LIFETIME, {})
+            and month is not None
+            and lifetime.start == month.start
+            and "month" not in st.periods.previous
+        ):
+            # Stored before 0.6.4: a lifetime that began with the month may have been seeded from it.
+            lifetime.start_known = False
         session = data.get("session")
         st.session = _build(ChargingSession, session) if session else None
         st.alerts_armed = dict(data.get("alerts_armed") or {})
         st.temp_bins = {str(k): dict(v) for k, v in (data.get("temp_bins") or {}).items()}
+        no_temp = data.get("trips_no_temp")
+        st.trips_no_temp = {str(k): float(v) for k, v in no_temp.items()} if isinstance(no_temp, dict) else None
         st.speed_bins = {str(k): dict(v) for k, v in (data.get("speed_bins") or {}).items()}
         st.trips = [dict(t) for t in data.get("trips") or []]
         if "capacity_estimate" not in data:

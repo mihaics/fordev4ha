@@ -186,8 +186,11 @@ class PricingMixin:
         # No value means no solar energy, not the last value carried on.
         self._solar_kw = self.solar_surplus_kw() or 0.0
 
-    def _solar_available(self, since: float | None, now_ts: float) -> float:
-        """Solar surplus in kWh since `since`, at most SOLAR_WINDOW_MAX_S of it."""
+    def _solar_available(self, since: float | None, now_ts: float, capped: bool = True) -> float:
+        """Solar surplus in kWh since `since`, at most SOLAR_WINDOW_MAX_S of it when capped.
+
+        An estimate of a session's energy covers the whole time since `since`: not capped.
+        """
         if since is None or now_ts <= since or not self.config.get(CONF_SOLAR_POWER_ENTITY):
             return 0.0
         elapsed = now_ts - since
@@ -195,4 +198,4 @@ class PricingMixin:
             # Not followed over the whole step (a restart): the power now, for the step.
             return (self.solar_surplus_kw() or 0.0) * min(elapsed, SOLAR_WINDOW_MAX_S) / 3600
         self._solar_flush(now_ts)
-        return self._solar_kwh * min(1.0, SOLAR_WINDOW_MAX_S / elapsed)
+        return self._solar_kwh * (min(1.0, SOLAR_WINDOW_MAX_S / elapsed) if capped else 1.0)

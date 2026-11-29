@@ -82,6 +82,8 @@ class RangeModelState:
     cycle_x_hvac: float = 0.0
     cycle_charged: float = 0.0
     cycle_km: float = 0.0
+    # Energy used while parked in this cycle (also with the ignition on, not moving): not driving.
+    cycle_parked: float = 0.0
     # kWh the model battery was short of full when the cycle began: 0 after a calibration, more
     # for the cycle that began at setup or at a reset. None in state stored before 0.5.0.
     cycle_deficit: float | None = None
@@ -113,9 +115,10 @@ class CalibrationResult:
     ratio: float
     km: float
     charged_kwh: float
-    # Energy used in the cycle: what was charged, less what only refilled a battery that was
-    # not full when the cycle began.
+    # Energy used driving in the cycle: what was charged, less what only refilled a battery that
+    # was not full when the cycle began, less parked_kwh.
     used_kwh: float
+    parked_kwh: float
     predicted_kwh: float
     error_pct: float
     a: float
@@ -204,6 +207,26 @@ def calibration_allowed(st: RangeModelState, now_ts: float) -> bool:
     return st.last_calibration is None or now_ts - st.last_calibration >= MIN_CALIBRATION_GAP_S
 
 
+def _bounded_fit(p11: float, p12: float, p22: float, r1: float, r2: float) -> tuple[float, float]:
+    """The (a, b) within A_BOUNDS and B_BOUNDS that minimises p11 a² + 2 p12 a b + p22 b² - 2 r1 a - 2 r2 b.
+
+    The objective is convex: the free minimum when it is within the bounds, else the best of the
+    four edges, each with one factor at a bound and the other at its best value for it.
+    """
+    det = p11 * p22 - p12 * p12
+    a, b = (r1 * p22 - p12 * r2) / det, (p11 * r2 - p12 * r1) / det
+    if A_BOUNDS[0] <= a <= A_BOUNDS[1] and B_BOUNDS[0] <= b <= B_BOUNDS[1]:
+        return a, b
+    edges = [(a_, _clamp((r2 - p12 * a_) / p22, B_BOUNDS)) for a_ in A_BOUNDS]
+    edges += [(_clamp((r1 - p12 * b_) / p11, A_BOUNDS), b_) for b_ in B_BOUNDS]
+
+    def objective(ab: tuple[float, float]) -> float:
+        a_, b_ = ab
+        return p11 * a_ * a_ + 2 * p12 * a_ * b_ + p22 * b_ * b_ - 2 * r1 * a_ - 2 * r2 * b_
+
+    return min(edges, key=objective)
+
+
 def calibrate(
     st: RangeModelState,
     capacity_kwh: float,
@@ -219,10 +242,11 @@ def calibrate(
     estimate_capacity is False when the session's energy was itself derived from the state of
     charge. end_deficit is what the battery is short of full now: 0 at 100 %, more for a
     calibration at a lower charge target, where the car's state of charge says how much.
-    Energy used = charged - (deficit at the start of the cycle) + (deficit now).
+    Energy used = charged - (deficit at the start of the cycle) + (deficit now); the energy used
+    while parked is left out, the model predicts only driving.
     """
     x1, x2 = st.cycle_x_drive, st.cycle_x_hvac
-    y = max(st.cycle_charged - (st.cycle_deficit or 0.0) + end_deficit, 0.0)
+    y = max(st.cycle_charged - (st.cycle_deficit or 0.0) + end_deficit - st.cycle_parked, 0.0)
     pred = st.a * x1 + st.b * x2
     ratio = y / pred if pred > 0 else 0.0
     valid = x1 + x2 >= MIN_CYCLE_MODEL_KWH and RATIO_BOUNDS[0] <= ratio <= RATIO_BOUNDS[1]
@@ -237,11 +261,7 @@ def calibrate(
         s22 = LAMBDA * st.s22 + x2 * x2
         s1y = LAMBDA * st.s1y + x1 * y
         s2y = LAMBDA * st.s2y + x2 * y
-        r1 = s1y + w * st.a0
-        r2 = s2y + w * st.b0
-        det = (s11 + w) * (s22 + w) - s12 * s12
-        a = _clamp((r1 * (s22 + w) - s12 * r2) / det, A_BOUNDS)
-        b = _clamp(((s11 + w) * r2 - s12 * r1) / det, B_BOUNDS)
+        a, b = _bounded_fit(s11 + w, s12, s22 + w, s1y + w * st.a0, s2y + w * st.b0)
         updates = {
             "s11": s11, "s12": s12, "s22": s22, "s1y": s1y, "s2y": s2y,
             "a": a, "b": b,
@@ -261,6 +281,7 @@ def calibrate(
         km=st.cycle_km,
         charged_kwh=st.cycle_charged,
         used_kwh=y,
+        parked_kwh=st.cycle_parked,
         predicted_kwh=pred,
         error_pct=error_pct,
         a=a,
@@ -278,6 +299,7 @@ def calibrate(
         cycle_x_hvac=0.0,
         cycle_charged=0.0,
         cycle_km=0.0,
+        cycle_parked=0.0,
         cycle_deficit=end_deficit,
         last_calibration=now_ts,
         last_result=asdict(result),

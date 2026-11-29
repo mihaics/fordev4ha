@@ -6,7 +6,7 @@ the counters when tracking started and never rolls.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 
 PERIODS = ("day", "week", "month", "year")
@@ -19,6 +19,9 @@ class PeriodSnapshot:
 
     start: str  # ISO date
     values: dict[str, float] = field(default_factory=dict)
+    # False for a lifetime snapshot that took the month's start because tracking began on a day
+    # that is not known.
+    start_known: bool = True
 
 
 @dataclass
@@ -65,14 +68,14 @@ def roll_periods(st: PeriodState, now_local: datetime, totals: dict[str, float])
             continue
         missing = {c: v for c, v in totals.items() if c not in snap.values}
         if missing:
-            snapshots[period] = PeriodSnapshot(snap.start, {**snap.values, **missing})
+            snapshots[period] = replace(snap, values={**snap.values, **missing})
     lifetime = snapshots.get(LIFETIME)
     if lifetime is None:
         snapshots[LIFETIME] = PeriodSnapshot(now_local.date().isoformat(), dict(totals))
     else:
         missing = {c: v for c, v in totals.items() if c not in lifetime.values}
         if missing:
-            snapshots[LIFETIME] = PeriodSnapshot(lifetime.start, {**lifetime.values, **missing})
+            snapshots[LIFETIME] = replace(lifetime, values={**lifetime.values, **missing})
     return PeriodState(snapshots, previous)
 
 
@@ -91,7 +94,7 @@ def seed_long_periods(st: PeriodState, now_local: datetime) -> PeriodState:
     if "year" not in snapshots and date.fromisoformat(month.start) >= year_start:
         snapshots["year"] = PeriodSnapshot(year_start.isoformat(), dict(month.values))
     if LIFETIME not in snapshots:
-        snapshots[LIFETIME] = PeriodSnapshot(month.start, dict(month.values))
+        snapshots[LIFETIME] = PeriodSnapshot(month.start, dict(month.values), start_known=False)
     return PeriodState(snapshots, dict(st.previous))
 
 
@@ -102,7 +105,7 @@ def add_distance(st: PeriodState) -> PeriodState:
     that began before tracking did. "odometer" stays the km tracked alongside the energy and cost.
     """
     snapshots = {
-        k: PeriodSnapshot(s.start, {**s.values, "distance": s.values["odometer"]})
+        k: replace(s, values={**s.values, "distance": s.values["odometer"]})
         if "odometer" in s.values and "distance" not in s.values
         else s
         for k, s in st.snapshots.items()
@@ -119,7 +122,7 @@ def set_distance_start(st: PeriodState, period: str, odometer_km: float) -> Peri
     snap = st.snapshots.get(period)
     if snap is None:
         raise ValueError(f"no {period} period yet")
-    snapshots = {**st.snapshots, period: PeriodSnapshot(snap.start, {**snap.values, "distance": odometer_km})}
+    snapshots = {**st.snapshots, period: replace(snap, values={**snap.values, "distance": odometer_km})}
     return PeriodState(snapshots, dict(st.previous))
 
 

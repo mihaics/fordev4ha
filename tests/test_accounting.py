@@ -20,7 +20,7 @@ def test_drop_counts_used():
 def test_plugged_rise_counts_added():
     st = apply_soc_change(SocAccountingState(last_soc=40, regen_credit=2), 90, CAP, True, True)
     assert st.energy_added == pytest.approx(30.0)
-    assert st.regen_credit == 0
+    assert st.regen_credit == 2  # still owed to the next drop
 
 
 def test_plugged_rise_away_not_home():

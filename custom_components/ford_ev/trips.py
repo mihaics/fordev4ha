@@ -24,10 +24,14 @@ def bin_key(temp_c: float) -> str:
 
 def add_to_bin(bins: Bins, key: str, km: float = 0.0, kwh: float = 0.0, cost: float = 0.0) -> None:
     """Add a trip, or energy that arrived after it, to a band."""
-    band = bins.setdefault(key, {"km": 0.0, "kwh": 0.0, "cost": 0.0})
-    band["km"] = band.get("km", 0.0) + km
-    band["kwh"] = band.get("kwh", 0.0) + kwh
-    band["cost"] = band.get("cost", 0.0) + cost
+    add_to(bins.setdefault(key, {"km": 0.0, "kwh": 0.0, "cost": 0.0}), km, kwh, cost)
+
+
+def add_to(group: dict[str, float], km: float = 0.0, kwh: float = 0.0, cost: float = 0.0) -> None:
+    """Add a trip, or energy that arrived after it, to a band or another group of trips."""
+    group["km"] = group.get("km", 0.0) + km
+    group["kwh"] = group.get("kwh", 0.0) + kwh
+    group["cost"] = group.get("cost", 0.0) + cost
 
 
 def bin_rows(bins: Bins) -> list[dict[str, Any]]:
@@ -48,9 +52,9 @@ def bin_rows(bins: Bins) -> list[dict[str, Any]]:
     return rows
 
 
-def measured_consumption(bins: Bins, unbanded: list[dict[str, Any]] | None = None) -> float | None:
+def measured_consumption(bins: Bins, unbanded: dict[str, float] | None = None) -> float | None:
     """kWh/100 km over all bands and the trips with energy that are in none (no temperature)."""
-    groups = [*bins.values(), *(unbanded or [])]
+    groups = [*bins.values(), *([unbanded] if unbanded else [])]
     km = sum(group.get("km") or 0.0 for group in groups)
     if km < MIN_TOTAL_KM:
         return None

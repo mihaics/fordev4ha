@@ -31,7 +31,7 @@ def apply_soc_change(
 
     Deltas are taken against the last known SoC, so gaps while the car sleeps are not lost.
     Small rises while unplugged are regeneration: they are credited against the next drop
-    instead of being counted as both added and used.
+    instead of being counted as both added and used. A charge in between keeps the credit.
     """
     if st.last_soc is None:
         return replace(st, last_soc=new_soc)
@@ -41,12 +41,7 @@ def apply_soc_change(
 
     if delta > 0 and (plugged or delta >= UNPLUGGED_CHARGE_POINTS):
         added = delta * kwh_per_point
-        return replace(
-            st,
-            last_soc=new_soc,
-            energy_added=st.energy_added + added,
-            regen_credit=0.0,
-        )
+        return replace(st, last_soc=new_soc, energy_added=st.energy_added + added)
     if delta > 0:
         return replace(st, last_soc=new_soc, regen_credit=min(st.regen_credit + delta, REGEN_CREDIT_MAX))
     if delta < 0:

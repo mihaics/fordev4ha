@@ -271,7 +271,7 @@ The car estimates its own range from its own state of charge. On LFP batteries t
    - the outside temperature: cold makes driving cost more;
    - and, when climate is on, how long heating or cooling ran to hold your setpoint.
 2. **Energy in.** Energy delivered by the charger is added to the model battery. If the car does not report charger energy for a session, the session's state-of-charge rise is used instead.
-3. **Calibration at 100 %.** When the car stays at 100 % for five minutes, the battery is known to be full. The energy charged since the previous 100 % is then exactly what the car used in that cycle. The model:
+3. **Calibration at 100 %.** When the car stays at 100 % for five minutes, the battery is known to be full. The energy charged since the previous 100 % is then exactly what the car used in that cycle; the energy used while parked is left out, because the model predicts driving. The model:
    - compares that with what it predicted;
    - refits two factors, one for driving and one for climate, by weighted least squares over recent cycles, with older cycles counting less;
    - resets the model battery to full.

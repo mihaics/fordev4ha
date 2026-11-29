@@ -64,7 +64,7 @@ from .range_model import (
 )
 from .state import STORAGE_VERSION, ChargingSession, EngineState
 from .trip_log import LATE_POSITION_S, Position, TripLog, build_record, position_of
-from .trips import TRIP_LOG_SIZE, add_to_bin, bin_key, speed_key
+from .trips import TRIP_LOG_SIZE, add_to, add_to_bin, bin_key, speed_key
 from .units import state_celsius, state_km, state_number, to_celsius, weather_celsius
 
 _LOGGER = logging.getLogger(__name__)
@@ -184,9 +184,16 @@ class FordEvEngine(PricingMixin):
             self.state.model = replace(
                 self.state.model, cycle_deficit=first_cycle_deficit(self.state.model, self.capacity_kwh)
             )
+        self._catch_up()
         self._recover_session()
         # Trips the log does not have yet (an older version kept only the short list).
         self.trip_log.seed(self.state.trips)
+        if self.state.trips_no_temp is None:
+            # State from before 0.6.4: the trips without a temperature are in the log only.
+            self.state.trips_no_temp = {"km": 0.0, "kwh": 0.0, "cost": 0.0}
+            for record in self.trip_log.records:
+                if record.get("temp") is None and record.get("kwh") is not None:
+                    add_to(self.state.trips_no_temp, km=record["km"], kwh=record["kwh"], cost=record.get("cost") or 0.0)
         self._recover_trip()
 
         self._unsubs.append(
@@ -227,6 +234,22 @@ class FordEvEngine(PricingMixin):
         self.save()
         self.notify_listeners()
         await self.async_refresh_forecast()
+
+    def _catch_up(self) -> None:
+        """Count what the car reported while Home Assistant was stopped, before a session is closed.
+
+        Its current counter and state of charge are only seen again when they change. They are
+        applied in the order of one update of the car: counter, state of charge, then the plug
+        status, which _recover_session handles.
+        """
+        st = self.state
+        charging = self.fcq_state("elvehcharging")
+        reading = self._charger_reading(charging)
+        if reading is not None and st.charger_last_reading is not None and reading != st.charger_last_reading:
+            self._on_charger(reading, self._is_dc(charging))
+        soc = state_number(self.fcq_state("soc"))
+        if soc is not None and st.soc.last_soc is not None and soc != st.soc.last_soc:
+            self._on_soc(soc)
 
     async def async_stop(self) -> None:
         """Stop listening and save."""
@@ -308,7 +331,7 @@ class FordEvEngine(PricingMixin):
         price, solar_price = self.price(), self.known_solar_price()
         if price is None or solar_price is None:
             return False
-        saving = max(price - solar_price, 0.0)
+        saving = price - solar_price
         st.solar_savings = st.charger_energy_solar * saving
         for snap in st.periods.snapshots.values():
             if "charger_energy_solar" in snap.values:
@@ -515,6 +538,8 @@ class FordEvEngine(PricingMixin):
                 last["cost"] = (last.get("cost") or 0.0) + cost
                 if last.get("bin") is not None:
                     add_to_bin(st.temp_bins, last["bin"], kwh=used, cost=cost)
+                elif st.trips_no_temp is not None:
+                    add_to(st.trips_no_temp, kwh=used, cost=cost)
                 if last.get("speed_bin") is not None:
                     add_to_bin(st.speed_bins, last["speed_bin"], kwh=used)
                 if st.trips and st.trips[-1]["end_ts"] == last.get("end_ts") and st.trips[-1].get("kwh") is not None:
@@ -529,6 +554,7 @@ class FordEvEngine(PricingMixin):
             return
         st.parked_energy += used
         st.parked_cost += cost
+        st.model = replace(st.model, cycle_parked=st.model.cycle_parked + used)
 
     def _on_charger(self, reading: float, dc: bool) -> None:
         st = self.state
@@ -564,13 +590,22 @@ class FordEvEngine(PricingMixin):
                 "model_soc": model_soc(st.model, self.capacity_kwh),
                 "dc_kwh": increment if dc else 0.0,
             }
-        if reading != st.charger_last_reading:
+        changed = reading != st.charger_last_reading
+        if changed:
             # The energy of the next step builds up from this change on.
             st.charger_last_ts = now_ts
             self._solar_reset(now_ts)
         st.charger_last_reading = reading
+        if session is not None and session.fallback_open > 0 and increment > 0:
+            # Energy already estimated from the state of charge, reported late by the counter.
+            late = min(increment, session.fallback_open)
+            session.fallback_open -= late
+            increment -= late
+        solar_before = st.charger_energy_solar
         if increment > 0:
             self._add_charger_energy(increment, dc, solar_kwh)
+        if session is not None and changed and (session.home if session.home_known else self.is_home()):
+            session.solar_unused += max(solar_kwh - (st.charger_energy_solar - solar_before), 0.0)
         self.save()
 
     # Solar surplus is added up between two changes of the charger counter, from the changes of
@@ -607,7 +642,7 @@ class FordEvEngine(PricingMixin):
             if st.billed_energy_home is not None:
                 st.billed_energy_home += priced.billed_kwh
             if st.solar_savings is not None:
-                st.solar_savings += priced.solar_kwh * max(price - solar_price, 0.0)
+                st.solar_savings += priced.solar_kwh * (price - solar_price)
             st.cost_home += priced.cost
         else:
             priced = price_charge(kwh, self.loss_pct(dc), self.public_price() or 0.0)
@@ -650,7 +685,7 @@ class FordEvEngine(PricingMixin):
             "cost_home" if home else "cost_public": amount,
         }
         if st.solar_savings is not None:
-            added["solar_savings"] = priced.solar_kwh * max(price - solar_price, 0.0) if home else 0.0
+            added["solar_savings"] = priced.solar_kwh * (price - solar_price) if home else 0.0
         if st.billed_energy_home is not None:
             added["billed_energy_home"] = priced.billed_kwh if home else 0.0
         for counter, value in added.items():
@@ -815,8 +850,17 @@ class FordEvEngine(PricingMixin):
                 return
             missing = min(missing, session.counter_missed_kwh - session.fallback_kwh)
         if missing > tolerance:
-            self._add_charger_energy(missing, self._is_dc(self.fcq_state("elvehcharging")))
+            # The solar surplus the counted energy left, and the surplus since the counter last changed.
+            now_ts = dt_util.utcnow().timestamp()
+            tail = self._solar_available(max(st.charger_last_ts or 0.0, session.start_ts), now_ts, capped=False)
+            solar_before = st.charger_energy_solar
+            self._add_charger_energy(missing, self._is_dc(self.fcq_state("elvehcharging")), session.solar_unused + tail)
+            used = st.charger_energy_solar - solar_before
+            from_unused = min(used, session.solar_unused)
+            session.solar_unused -= from_unused
+            self._solar_kwh = max(self._solar_kwh - (used - from_unused), 0.0)
             session.fallback_kwh += missing
+            session.fallback_open += missing
 
     def _finalise_session(self, to: str, end_ts: float) -> None:
         st = self.state
@@ -1088,6 +1132,7 @@ class FordEvEngine(PricingMixin):
                 st.idle_energy += kwh
                 st.parked_energy += kwh
                 st.parked_cost += cost or 0.0
+                st.model = replace(st.model, cycle_parked=st.model.cycle_parked + kwh)
             return
         start_ts = before.trip_start_ts
         hours = (end_ts - start_ts) / 3600 if start_ts is not None else None
@@ -1100,6 +1145,8 @@ class FordEvEngine(PricingMixin):
         band = bin_key(temp) if kwh is not None and temp is not None else None
         if band is not None:
             add_to_bin(st.temp_bins, band, km=km, kwh=kwh or 0.0, cost=cost or 0.0)
+        elif kwh is not None and st.trips_no_temp is not None:
+            add_to(st.trips_no_temp, km=km, kwh=kwh, cost=cost or 0.0)
         speed = km / hours if hours is not None and hours >= 0.02 else None
         speed_band = speed_key(speed) if kwh is not None and speed is not None else None
         if speed_band is not None:
@@ -1279,8 +1326,9 @@ class FordEvEngine(PricingMixin):
         factors = (
             f"Drive x{result.a:.2f}, climate x{result.b:.2f}." if result.valid else f"Not used (ratio {result.ratio:.2f})."
         )
+        parked = f" (+{result.parked_kwh:.1f} parked)" if result.parked_kwh > 0 else ""
         summary = (
-            f"{result.km:.0f} km, {result.used_kwh:.1f} kWh used, model {result.predicted_kwh:.1f} kWh "
+            f"{result.km:.0f} km, {result.used_kwh:.1f} kWh used{parked}, model {result.predicted_kwh:.1f} kWh "
             f"({result.error_pct:+.1f}%). {factors}"
         )
         self.emit("report", "calibration", {**asdict(result), "summary": summary})
