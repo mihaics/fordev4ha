@@ -139,6 +139,8 @@ class FordEvEngine(PricingMixin):
         # The last change of the charger counter while no session was open, with the totals
         # before it; not persisted.
         self._free_step: dict[str, Any] | None = None
+        # Amounts owed by the counter step being booked, while no session is open.
+        self._owed_now: list[tuple[str, dict[str, float]]] | None = None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -314,13 +316,18 @@ class FordEvEngine(PricingMixin):
         energy = max(st.soc.last_soc - st.soc.regen_credit, 0.0) / 100 * self.capacity_kwh
         st.battery_value = energy * price
         st.driving_cost = st.soc.energy_used * price
+        st.parked_cost = st.parked_energy * price
         for snap in st.periods.snapshots.values():
             snap.values["driving_cost"] = snap.values.get("energy_used", st.soc.energy_used) * price
+            snap.values["parked_cost"] = snap.values.get("parked_energy", st.parked_energy) * price
         if st.summary_totals is not None:
             st.summary_totals["driving_cost"] = st.summary_totals.get("energy_used", st.soc.energy_used) * price
+            st.summary_totals["parked_cost"] = st.summary_totals.get("parked_energy", st.parked_energy) * price
         for previous in st.periods.previous.values():
             if "energy_used" in previous:
                 previous["driving_cost"] = previous["energy_used"] * price
+            if "parked_energy" in previous:
+                previous["parked_cost"] = previous["parked_energy"] * price
         return True
 
     def _ensure_solar_savings(self) -> bool:
@@ -559,7 +566,13 @@ class FordEvEngine(PricingMixin):
             return
         st.parked_energy += used
         st.parked_cost += cost
-        st.model = replace(st.model, cycle_parked=st.model.cycle_parked + used)
+        self._take_parked(used)
+
+    def _take_parked(self, kwh: float) -> None:
+        """Energy used while parked: out of the model battery, and kept apart from driving in the cycle."""
+        model = self.state.model
+        energy = None if model.model_energy is None else max(model.model_energy - kwh, -self.capacity_kwh)
+        self.state.model = replace(model, model_energy=energy, cycle_parked=model.cycle_parked + kwh)
 
     def _on_charger(self, reading: float, dc: bool) -> None:
         st = self.state
@@ -618,8 +631,13 @@ class FordEvEngine(PricingMixin):
             session.fallback_open -= late
             increment -= late
         solar_before = st.charger_energy_solar
+        # What this step owes while no session is open goes with it if a session adopts the step.
+        self._owed_now = [] if session is None else None
         if increment > 0:
             self._add_charger_energy(increment, dc, solar_kwh)
+        if session is None and changed and self._free_step is not None and self._free_step["ts"] == now_ts:
+            self._free_step["owed"] = self._owed_now
+        self._owed_now = None
         if session is not None and changed and (session.home if session.home_known else self.is_home()):
             session.solar_unused += max(solar_kwh - (st.charger_energy_solar - solar_before), 0.0)
         self.save()
@@ -653,25 +671,44 @@ class FordEvEngine(PricingMixin):
         if self._charging_at_home():
             price, solar_price = self.price(), self.known_solar_price()
             priced = price_charge(kwh, self.loss_pct(dc), price or 0.0, solar_kwh, solar_price or 0.0)
+            solar, grid = priced.solar_kwh, priced.billed_kwh - priced.solar_kwh
             st.charger_energy_home += kwh
-            st.charger_energy_solar += priced.solar_kwh
+            st.charger_energy_solar += solar
             if st.billed_energy_home is not None:
                 st.billed_energy_home += priced.billed_kwh
-            if self.price_waiting() or (solar_price is None and priced.solar_kwh > 0):
-                # A configured price has no value yet: the money waits for it.
-                self._unpriced("home_billed", priced.billed_kwh)
-                self._unpriced("home_solar", priced.solar_kwh)
-                return
-            if price is not None and st.solar_savings is not None:
-                st.solar_savings += priced.solar_kwh * (price - (solar_price or 0.0))
-            st.cost_home += priced.cost
+            # What has a price is booked now, at that price; what waits for one is owed.
+            owed: dict[str, float] = {}
+            cost = 0.0
+            if price is not None:
+                cost += grid * price
+            elif self.price_waiting():
+                owed["grid_kwh"] = grid
+            if solar > 0:
+                if solar_price is not None:
+                    cost += solar * solar_price
+                else:
+                    owed["solar_kwh"] = solar
+                # The savings compare with a grid price; without one configured there are none.
+                if st.solar_savings is not None and (price is not None or self.price_waiting()):
+                    if price is not None and solar_price is not None:
+                        st.solar_savings += solar * (price - solar_price)
+                    else:
+                        owed["savings"] = solar * (price or 0.0) - solar * (solar_price or 0.0)
+                        if price is None:
+                            owed["savings_grid_kwh"] = solar
+                        if solar_price is None:
+                            owed["savings_solar_kwh"] = solar
+            if owed:
+                self._owe("home", owed)
+            st.cost_home += cost
         else:
-            if self.public_price_waiting():
-                self._unpriced("public_billed", kwh * (1 + self.loss_pct(dc) / 100))
-                return
-            priced = price_charge(kwh, self.loss_pct(dc), self.public_price() or 0.0)
-            st.cost_public += priced.cost
-        self._add_cost(priced.cost)
+            public = self.public_price()
+            priced = price_charge(kwh, self.loss_pct(dc), public or 0.0)
+            cost = priced.cost
+            if public is None and self.public_price_waiting():
+                self._owe("public", {"public_kwh": priced.billed_kwh})
+            st.cost_public += cost
+        self._add_cost(cost)
 
     def _add_cost(self, cost: float) -> None:
         st = self.state
@@ -679,37 +716,97 @@ class FordEvEngine(PricingMixin):
         if st.battery_value is not None:
             st.battery_value += cost
 
-    def _unpriced(self, key: str, kwh: float) -> None:
-        if kwh > 0:
-            self.state.unpriced[key] = self.state.unpriced.get(key, 0.0) + kwh
+    def _owe(self, kind: str, amounts: dict[str, float], session_ts: float | None = None) -> None:
+        """Add to what is owed for energy of the open session (or of none) while a price has no value."""
+        st = self.state
+        owner = session_ts if session_ts is not None else (st.session.start_ts if st.session is not None else None)
+        entry = next((e for e in st.unpriced if e["kind"] == kind and e.get("session") == owner), None)
+        if entry is None:
+            entry = {"kind": kind, "session": owner}
+            st.unpriced.append(entry)
+        for key, value in amounts.items():
+            entry[key] = entry.get(key, 0.0) + value
+        if self._owed_now is not None:
+            self._owed_now.append((kind, dict(amounts)))
+
+    def _move_owed(self, kind: str, amounts: dict[str, float], to_session: float) -> None:
+        """Hand amounts owed without a session to a session that adopted their energy."""
+        st = self.state
+        entry = next((e for e in st.unpriced if e["kind"] == kind and e.get("session") is None), None)
+        if entry is None:
+            return
+        for key, value in amounts.items():
+            entry[key] = entry.get(key, 0.0) - value
+        if not any(abs(v) > 1e-9 for k, v in entry.items() if k not in ("kind", "session")):
+            st.unpriced.remove(entry)
+        self._owe(kind, amounts, to_session)
+
+    @staticmethod
+    def _owed_kwh(entry: dict[str, Any]) -> float:
+        return entry.get("grid_kwh", 0.0) + entry.get("solar_kwh", 0.0) + entry.get("public_kwh", 0.0)
 
     def _price_unpriced(self) -> bool:
         """Price what was charged while a configured price had no value. True when it did.
 
-        The cost lands in the report period when the price arrives.
+        The cost lands in the report period when the price arrives, and in the session the energy
+        was charged in: a session that is open meanwhile does not take it.
         """
         st = self.state
-        pending = st.unpriced
+        price, solar_price, public = self.price(), self.known_solar_price(), self.public_price()
+        no_grid_price = price is None and not self.price_waiting()
         done = False
-        if "home_billed" in pending:
-            price, solar_price = self.price(), self.known_solar_price()
-            solar = pending.get("home_solar", 0.0)
-            if price is not None and (solar_price is not None or solar == 0):
-                sp = solar_price or 0.0
-                cost = (pending["home_billed"] - solar) * price + solar * sp
+        for entry in list(st.unpriced):
+            cost = 0.0
+            if entry["kind"] == "home":
+                if entry.get("grid_kwh") and price is not None:
+                    cost += entry.pop("grid_kwh") * price
+                elif no_grid_price:
+                    entry.pop("grid_kwh", None)
+                if entry.get("solar_kwh") and solar_price is not None:
+                    cost += entry.pop("solar_kwh") * solar_price
+                if entry.get("savings_grid_kwh") and price is not None:
+                    entry["savings"] = entry.get("savings", 0.0) + entry.pop("savings_grid_kwh") * price
+                if entry.get("savings_solar_kwh") and solar_price is not None:
+                    entry["savings"] = entry.get("savings", 0.0) - entry.pop("savings_solar_kwh") * solar_price
+                if no_grid_price:
+                    for key in ("savings", "savings_grid_kwh", "savings_solar_kwh"):
+                        entry.pop(key, None)
+                if "savings" in entry and not entry.get("savings_grid_kwh") and not entry.get("savings_solar_kwh"):
+                    saving = entry.pop("savings")
+                    if st.solar_savings is not None:
+                        st.solar_savings += saving
+                    done = True
                 st.cost_home += cost
+            elif entry.get("public_kwh") and public is not None:
+                cost = entry.pop("public_kwh") * public
+                st.cost_public += cost
+            elif public is None and not self.public_price_waiting():
+                entry.pop("public_kwh", None)
+            if cost:
                 self._add_cost(cost)
-                if st.solar_savings is not None:
-                    st.solar_savings += solar * (price - sp)
-                pending.pop("home_billed")
-                pending.pop("home_solar", None)
+                self._settle_in_session(entry.get("session"), cost)
                 done = True
-        if "public_billed" in pending and (public := self.public_price()) is not None:
-            cost = pending.pop("public_billed") * public
-            st.cost_public += cost
-            self._add_cost(cost)
-            done = True
+            if not any(v for k, v in entry.items() if k not in ("kind", "session")):
+                st.unpriced.remove(entry)
+            elif entry.get("session") is not None:
+                self._report_unpriced(entry["session"])
         return done
+
+    def _settle_in_session(self, owner: float | None, cost: float) -> None:
+        """Put a late-priced cost in the session it belongs to, and out of any other that is open."""
+        st = self.state
+        if st.session is not None and owner != st.session.start_ts:
+            st.session.cost_at_start += cost
+        last = st.last_session
+        if owner is not None and last is not None and last.get("start_ts") == owner:
+            last["cost"] = round((last.get("cost") or 0.0) + cost, 2)
+            self._report_unpriced(owner)
+
+    def _report_unpriced(self, owner: float) -> None:
+        last = self.state.last_session
+        if last is not None and last.get("start_ts") == owner:
+            owed = sum(self._owed_kwh(e) for e in self.state.unpriced if e.get("session") == owner)
+            last["unpriced_kwh"] = round(owed, 3)
 
     def add_past_charge(
         self,
@@ -823,7 +920,10 @@ class FordEvEngine(PricingMixin):
         if st.session is None or st.pending_session_end is not None:
             return
         if (prev == "C" and new in ("A", "B")) or new == "A":
-            st.pending_session_end = {"ts": dt_util.utcnow().timestamp(), "to": new}
+            now_ts = dt_util.utcnow().timestamp()
+            # The solar surplus up to the end, for an estimate: later production is not this charge's.
+            since = max(st.charger_last_ts or 0.0, st.session.start_ts)
+            st.pending_session_end = {"ts": now_ts, "to": new, "solar": self._solar_available(since, now_ts, capped=False)}
             self._session_end_timer = async_call_later(self.hass, SESSION_END_DELAY_S, self._on_session_end_timer)
             self.save()
 
@@ -856,6 +956,9 @@ class FordEvEngine(PricingMixin):
             if before is not None and step["after"] > before > 0:
                 session.counter_missed_kwh = before
         st.session = session
+        if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S:
+            for kind, amounts in step.get("owed") or []:
+                self._move_owed(kind, amounts, session.start_ts)
         if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S and step["late"] > 0:
             # That first step was taken for the last session reported late: it is this session's.
             self._add_charger_energy(step["late"], step["dc"])
@@ -876,7 +979,7 @@ class FordEvEngine(PricingMixin):
         self._session_end_timer = None
         pending = self.state.pending_session_end
         if pending is not None:
-            self._finalise_session(pending["to"], pending["ts"])
+            self._finalise_session(pending["to"], pending["ts"], pending.get("solar"))
 
     def _recover_session(self) -> None:
         st = self.state
@@ -887,14 +990,15 @@ class FordEvEngine(PricingMixin):
             if evcc == "C":
                 st.pending_session_end = None
             else:
-                self._finalise_session(st.pending_session_end["to"], st.pending_session_end["ts"])
+                pending = st.pending_session_end
+                self._finalise_session(pending["to"], pending["ts"], pending.get("solar"))
         elif st.session is not None and st.pending_session_end is None and evcc != "C":
             self._finalise_session(evcc, dt_util.utcnow().timestamp())
         elif st.session is None and evcc == "C":
             # Started while the car was charging: no change to "charging" will come.
             self._start_session()
 
-    def _apply_session_fallback(self) -> None:
+    def _apply_session_fallback(self, solar_at_end: float | None = None) -> None:
         """Count energy of the open session that the charger counter did not report.
 
         The counter restarts when a charging run restarts within a session, and the end of the
@@ -925,7 +1029,10 @@ class FordEvEngine(PricingMixin):
         if missing > tolerance:
             # The solar surplus the counted energy left, and the surplus since the counter last changed.
             now_ts = dt_util.utcnow().timestamp()
-            tail = self._solar_available(max(st.charger_last_ts or 0.0, session.start_ts), now_ts, capped=False)
+            if solar_at_end is None:
+                tail = self._solar_available(max(st.charger_last_ts or 0.0, session.start_ts), now_ts, capped=False)
+            else:
+                tail = solar_at_end
             solar_before = st.charger_energy_solar
             self._add_charger_energy(missing, self._is_dc(self.fcq_state("elvehcharging")), session.solar_unused + tail)
             used = st.charger_energy_solar - solar_before
@@ -935,14 +1042,17 @@ class FordEvEngine(PricingMixin):
             session.fallback_kwh += missing
             session.fallback_open += missing
 
-    def _finalise_session(self, to: str, end_ts: float) -> None:
+    def _finalise_session(self, to: str, end_ts: float, solar_at_end: float | None = None) -> None:
         st = self.state
         session = st.session
         st.pending_session_end = None
         if session is None:
             return
         end_soc = self.current_soc()
-        self._apply_session_fallback()
+        if solar_at_end is not None and (st.charger_last_ts or 0.0) > end_ts:
+            # The counter changed after the end: the surplus up to then was offered to that step.
+            solar_at_end = 0.0
+        self._apply_session_fallback(solar_at_end)
         st.late_estimate = session.fallback_open
         estimated_kwh = session.fallback_kwh
         kwh = max(st.charger_energy - session.charger_at_start, 0.0)
@@ -994,6 +1104,9 @@ class FordEvEngine(PricingMixin):
             "range_km": state_km(self.fcq_state("elveh")),
             "model_soc_at_start": session.model_soc_at_start,
             "summary": summary,
+            "start_ts": session.start_ts,
+            # Energy charged while a configured price had no value: its cost is not in "cost" yet.
+            "unpriced_kwh": round(sum(self._owed_kwh(e) for e in st.unpriced if e.get("session") == session.start_ts), 3),
         }
         if kwh > 0:
             st.sessions_count += 1
@@ -1210,7 +1323,7 @@ class FordEvEngine(PricingMixin):
                 st.idle_energy += kwh
                 st.parked_energy += kwh
                 st.parked_cost += cost or 0.0
-                st.model = replace(st.model, cycle_parked=st.model.cycle_parked + kwh)
+                self._take_parked(kwh)
             return
         start_ts = before.trip_start_ts
         hours = (end_ts - start_ts) / 3600 if start_ts is not None else None

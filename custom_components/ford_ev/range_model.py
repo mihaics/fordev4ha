@@ -320,11 +320,12 @@ def first_cycle_deficit(st: RangeModelState, capacity_kwh: float) -> float:
     """The deficit of a cycle that began before it was recorded, from the cycle so far.
 
     Until the first calibration the factors do not change, so the model battery at the start
-    of the cycle is what it holds now, plus what the model took out, less what was charged.
+    of the cycle is what it holds now, plus what the model and parking took out, less what was
+    charged.
     """
     if st.last_calibration is not None or st.model_energy is None:
         return 0.0
-    start = st.model_energy + st.a * st.cycle_x_drive + st.b * st.cycle_x_hvac - st.cycle_charged
+    start = st.model_energy + st.a * st.cycle_x_drive + st.b * st.cycle_x_hvac + st.cycle_parked - st.cycle_charged
     return _clamp(capacity_kwh - start, (0.0, capacity_kwh))
 
 

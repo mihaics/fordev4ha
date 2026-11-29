@@ -210,8 +210,8 @@ async def test_estimate_of_a_session_without_a_counter_gets_its_solar(hass, fcq,
     await fcq.set("soc", "60")  # 6 kWh by state of charge, no counter
     await fcq.set("evccstatus", "B")
     await advance(hass, freezer, 121)
-    # 3 h of 2 kW: the whole session's surplus, not only two hours of it.
-    assert engine_of(entry).state.charger_energy_solar == pytest.approx(2.0 * (3 * 3600 + 121) / 3600, abs=0.01)
+    # 3 h of 2 kW: the whole session's surplus, not only two hours of it, and none after its end.
+    assert engine_of(entry).state.charger_energy_solar == pytest.approx(6.0, abs=0.01)
 
 
 async def test_estimate_after_a_restart_gets_the_solar_its_steps_left(hass, fcq, freezer):
@@ -229,5 +229,4 @@ async def test_estimate_after_a_restart_gets_the_solar_its_steps_left(hass, fcq,
     await fcq.set("soc", "65")  # 9 kWh by state of charge: 7 kWh estimated
     await fcq.set("evccstatus", "B")
     await advance(hass, freezer, 121)
-    tail = 2.0 * 121 / 3600
-    assert engine_of(entry).state.charger_energy_solar == pytest.approx(1.1 + 2.9 + tail, abs=0.01)
+    assert engine_of(entry).state.charger_energy_solar == pytest.approx(1.1 + 2.9, abs=0.01)

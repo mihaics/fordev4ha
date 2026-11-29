@@ -102,7 +102,7 @@ async def test_charge_while_the_tariff_has_no_value_is_priced_when_it_arrives(ha
     await hass.async_block_till_done()
     assert st.cost == pytest.approx(3.0)
     assert st.cost_home == pytest.approx(3.0)
-    assert st.unpriced == {}
+    assert st.unpriced == []
 
 
 async def test_solar_savings_wait_for_the_tariff(hass, fcq, freezer):
@@ -145,7 +145,7 @@ async def test_restart_keeps_the_solar_of_a_session_without_a_counter(hass, fcq,
     await fcq.set("soc", "65")  # 9 kWh by state of charge, no counter
     await fcq.set("evccstatus", "B")
     await advance(hass, freezer, 121)
-    assert engine_of(entry).state.charger_energy_solar == pytest.approx(2.0 * (4 * 3600 + 121) / 3600, abs=0.01)
+    assert engine_of(entry).state.charger_energy_solar == pytest.approx(8.0, abs=0.01)
 
 
 # ---------------------------------------------------------------------- non-finite readings

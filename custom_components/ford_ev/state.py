@@ -81,9 +81,11 @@ class EngineState:
     cost: float = 0.0
     cost_home: float = 0.0
     cost_public: float = 0.0
-    # Charged while a configured price had no value yet, priced when it has one: home_billed and
-    # home_solar (kWh at the meter, solar part of it), public_billed.
-    unpriced: dict[str, float] = field(default_factory=dict)
+    # What is owed for energy charged while a configured price had no value, one entry per kind
+    # (home, public) and session (its start_ts, or None): grid_kwh, solar_kwh, public_kwh waiting
+    # for their price; for the solar savings, savings (known part) and savings_grid_kwh /
+    # savings_solar_kwh waiting for the grid / solar price.
+    unpriced: list[dict[str, Any]] = field(default_factory=list)
     session: ChargingSession | None = None
     pending_session_end: dict[str, Any] | None = None
     # Estimated energy of the last closed session that the counter has not reported yet: a later
@@ -191,7 +193,7 @@ class EngineState:
         st.trips_no_temp = {str(k): float(v) for k, v in no_temp.items()} if isinstance(no_temp, dict) else None
         st.speed_bins = {str(k): dict(v) for k, v in (data.get("speed_bins") or {}).items()}
         st.trips = [dict(t) for t in data.get("trips") or []]
-        st.unpriced = {str(k): float(v) for k, v in (data.get("unpriced") or {}).items()}
+        st.unpriced = _unpriced(data.get("unpriced"))
         if "capacity_estimate" not in data:
             st.capacity_estimate = (st.model.last_result or {}).get("capacity_estimate_kwh")
         st.capacity_estimates = [float(v) for v in data.get("capacity_estimates") or []]
@@ -203,6 +205,24 @@ class EngineState:
         st.trip_start_pos = list(data["trip_start_pos"]) if data.get("trip_start_pos") else None
         st.trip_via = [list(p) for p in data.get("trip_via") or []]
         return st
+
+
+def _unpriced(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        return [dict(e) for e in raw if isinstance(e, dict) and e.get("kind") in ("home", "public")]
+    if not isinstance(raw, dict):
+        return []
+    # 0.6.5 kept only kWh at the meter: every part waits for its price.
+    entries: list[dict[str, Any]] = []
+    billed, solar = float(raw.get("home_billed", 0.0)), float(raw.get("home_solar", 0.0))
+    if billed > 0:
+        home: dict[str, Any] = {"kind": "home", "session": None, "grid_kwh": billed - solar}
+        if solar > 0:
+            home.update(solar_kwh=solar, savings=0.0, savings_grid_kwh=solar, savings_solar_kwh=solar)
+        entries.append(home)
+    if float(raw.get("public_billed", 0.0)) > 0:
+        entries.append({"kind": "public", "session": None, "public_kwh": float(raw["public_billed"])})
+    return entries
 
 
 def _build[T](cls: type[T], data: dict[str, Any]) -> T:

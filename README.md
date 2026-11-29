@@ -110,7 +110,7 @@ Settings you may change day to day are entities on the device, so they also appe
 
 ### How charging cost is estimated
 
-Each kWh the car reports is priced at the moment it is counted, so time-of-use and dynamic tariffs are handled correctly.
+Each kWh the car reports is priced with the prices in effect when it is counted. When a tariff is revised, the new price applies from then on; charging already counted keeps the price it had. Energy charged while a configured price has no value yet is priced as soon as it has one.
 
 1. **Losses.** The billed energy is the reported energy plus the AC or DC losses, chosen by the charging type the car reports.
 2. **Location.** A charging session is billed in one place, where the car was when the session's first energy was counted: at home (the car's tracker is in the `home` zone) the electricity price applies; anywhere else, the public charging price.
@@ -120,7 +120,7 @@ The result is an estimate: the car reports energy in 0.5 kWh steps, and a foreca
 
 ### Adding past charges
 
-The **Add a past charge** action (`ford_ev.add_charge`) counts a charge the integration did not see, for example before it was installed. It takes the date, the energy as the car or its app reports it, home or public, and optionally the charging type, the solar share and the amount actually paid. The charge goes into the lifetime totals and into the week, month and year it belongs to; periods that started later do not change. The range model and the cost of driving are not affected. To correct the cost of a charge that is already counted, for example a public charge from its invoice, use energy 0 and the difference between the invoice and the cost booked for it (shown with the charging session), negative when the invoice is lower.
+The **Add a past charge** action (`ford_ev.add_charge`) counts a charge the integration did not see, for example before it was installed. It takes the date, the energy as the car or its app reports it, home or public, and optionally the charging type, the solar share and the amount actually paid. The charge goes into the lifetime totals and into the week, month and year it belongs to; periods that started later do not change. The range model and the cost of driving are not affected. To correct the cost of a charge that is already counted, for example a public charge from its invoice, use energy 0 and the difference between the invoice and the cost booked for it (shown with the charging session; while the session lists energy as unpriced, its cost is not complete), negative when the invoice is lower.
 
 ### Distance before installation
 
