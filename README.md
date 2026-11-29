@@ -114,7 +114,7 @@ Each kWh the car reports is priced with the prices in effect when it is counted.
 
 1. **Losses.** The billed energy is the reported energy plus the AC or DC losses, chosen by the charging type the car reports.
 2. **Location.** A charging session is billed in one place, where the car was when the session's first energy was counted: at home (the car's tracker is in the `home` zone) the electricity price applies; anywhere else, the public charging price.
-3. **Solar, at home only.** With a solar power sensor, the solar power above the house base load since the previous reading, followed as the sensor changes, covers the billed energy first and is priced at the solar kWh price; the rest is priced at the electricity price. The car is taken to charge at a steady power between two readings, so at any moment it uses at most that power of the surplus: a cloud within the step leaves part of the energy to the grid even when the surplus over the whole step would cover it.
+3. **Solar, at home only.** With a solar power sensor, the solar power above the house base load since the previous reading (for the first reading of a charge, since the car's update before it, when it was not charging yet), followed as the sensor changes, covers the billed energy first and is priced at the solar kWh price; the rest is priced at the electricity price. The car is taken to charge at a steady power between two readings, so at any moment it uses at most that power of the surplus: a cloud within the step leaves part of the energy to the grid even when the surplus over the whole step would cover it.
 
 The result is an estimate: the car reports energy in 0.5 kWh steps, and a forecast sensor is not a meter. Use **Add a past charge** to correct it with an invoice amount.
 
@@ -281,7 +281,7 @@ The car estimates its own range from its own state of charge. On LFP batteries t
    - resets the model battery to full.
 
    A full charge within six hours of the last calibration, or with less than 1 kWh charged in the cycle, is not used to refit the factors; the model battery is still set to full, and the cycle goes on to the next calibration. You see the error of each cycle and the learned factors on the dashboard.
-4. **Capacity estimate.** If the final charge of a cycle started below 80 %, the energy of that charge divided by the state-of-charge rise says how much the charger delivers for a full battery: the usable capacity plus the losses between the charger's counter and the battery, usually a few percent. The sensor shows the median of the last five. Compare it with the capacity you entered; it is never applied automatically.
+4. **Capacity estimate.** If the final charge of a cycle started below 80 % and ended at 100 % itself (not a charge that stopped below full before a descent took the car to 100 %), the energy of that charge divided by the state-of-charge rise says how much the charger delivers for a full battery: the usable capacity plus the losses between the charger's counter and the battery, usually a few percent. The sensor shows the median of the last five. Compare it with the capacity you entered; it is never applied automatically.
 
 To get good estimates, charge to 100 % now and then. Every full charge is one calibration. Until the first one, the dashboard shows "Not calibrated yet", and the model starts from the car's own state of charge and range: the drive factor takes the consumption the car's range implies, less the climate energy at the outside temperature, setpoint and average speed then, so the starting range is the car's (unless climate alone takes more, in cold weather at low speed). The first calibration after setup, or after a reset, covers a cycle that did not begin with a full battery: the energy that only filled the battery from where it was then is left out, using the car's state of charge at that moment. With **Calibrate at the charge target** on, a charge that reaches a target below 100 % also calibrates: the energy used in the cycle is then what was charged, corrected by how far from full the battery was at the start and at the end of the cycle, both from the car's state of charge.
 
@@ -319,7 +319,7 @@ Entity IDs follow the pattern `<platform>.ev_<entity name>`, for example `sensor
 | Charging state | Unplugged / plugged in, not charging / charging. |
 | Charging ends | When the car expects the running charge to finish. Empty when not charging. |
 | Data age | Minutes since the car last reported, updated every 5 minutes. |
-| Last charge | Summary of the last charging session. Its history is the charging log. Attributes include the energy that reached the battery and the session's efficiency, for sessions of at least 20 points. |
+| Last charge | Summary of the last charging session. Its history is the charging log. Attributes include the energy that reached the battery and the session's efficiency, for sessions of at least 20 points. A session that ended while Home Assistant was stopped has no duration or average power (`end_seen` false; `end` is when its end was noticed). |
 | Charging (binary sensor) | On while a charging session is open. |
 
 **Costs**

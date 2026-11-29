@@ -99,6 +99,8 @@ EFFICIENCY_BOUNDS_PCT = (75.0, 105.0)
 SAME_UPDATE_S = 5.0
 # "Unsupported" is a transient FCQ value; it must not overwrite the last real value.
 _INVALID = (STATE_UNKNOWN, STATE_UNAVAILABLE, "Unsupported")
+# What the car's charging status says while it charges.
+_CHARGING = ("IN_PROGRESS", "CHARGING")
 
 
 def signal_update(entry_id: str) -> str:
@@ -144,6 +146,9 @@ class FordEvEngine(PricingMixin):
         # The last change of the charger counter while no session was open, with the totals
         # before it; not persisted.
         self._free_step: dict[str, Any] | None = None
+        # Times of the car's last two updates (its refresh time changes with each).
+        self._refresh_last: float | None = None
+        self._refresh_prev: float | None = None
         # Amounts owed by the counter step being booked, while no session is open.
         self._owed_now: list[tuple[str, dict[str, float]]] | None = None
         # Window over which the charging power is measured: its start and the energy since.
@@ -602,7 +607,10 @@ class FordEvEngine(PricingMixin):
                 session.dc = dc
             reading = self._charger_reading(new_state)
             if reading is not None:
-                self._on_charger(reading, self._session_dc(new_state))
+                self._on_charger(reading, self._session_dc(new_state), run_start=prev not in _CHARGING)
+        elif key == "lastrefresh":
+            # Each update of the car: the one before this one bounds when a charge can have begun.
+            self._refresh_prev, self._refresh_last = self._refresh_last, dt_util.utcnow().timestamp()
         elif key == "evccstatus" and _valid(new_state):
             self._on_evcc(prev, new_state.state)
         elif key == "ignitionstatus" and _valid(new_state):
@@ -676,7 +684,7 @@ class FordEvEngine(PricingMixin):
         st = self.state
         if st.model.trip_start_ts is None and self._last_valid.get("ignitionstatus") in (None, "OFF"):
             return False
-        if self._last_valid.get("elvehcharging") in ("IN_PROGRESS", "CHARGING"):
+        if self._last_valid.get("elvehcharging") in _CHARGING:
             return False
         now_ts = dt_util.utcnow().timestamp()
         return st.charger_last_ts is None or now_ts - st.charger_last_ts > SAME_UPDATE_S
@@ -969,12 +977,20 @@ class FordEvEngine(PricingMixin):
         energy = None if model.model_energy is None else max(model.model_energy - kwh, -self.capacity_kwh)
         self.state.model = replace(model, model_energy=energy, cycle_parked=model.cycle_parked + kwh)
 
-    def _on_charger(self, reading: float, dc: bool) -> None:
+    def _on_charger(self, reading: float, dc: bool, run_start: bool = False) -> None:
         st = self.state
         now_ts = dt_util.utcnow().timestamp()
         since = st.charger_last_ts
         if st.session is not None:
             since = max(since or 0.0, st.session.start_ts)
+        if run_start:
+            # The first step of a charging run: at the car's update before this one it was not
+            # charging, so the energy was charged since then, not over the time the counter stood.
+            # The update that reports the step comes with its own refresh, just before it.
+            last, before = self._refresh_last, self._refresh_prev
+            bound = last if last is not None and now_ts - last > SAME_UPDATE_S else before
+            if bound is not None:
+                since = max(since or 0.0, bound)
         solar_kwh, solar_profile, solar_seconds = self._solar_window(since, now_ts)
         increment = charger_increment(st.charger_last_reading, reading)
         # The car is taken to charge at a steady power over the step: what the counter reports,
@@ -1414,7 +1430,8 @@ class FordEvEngine(PricingMixin):
                 pending = st.pending_session_end
                 self._finalise_session(pending["to"], pending["ts"], pending.get("solar"))
         elif st.session is not None and st.pending_session_end is None and evcc != "C":
-            self._finalise_session(evcc, dt_util.utcnow().timestamp())
+            # It ended while Home Assistant was stopped: when is not known.
+            self._finalise_session(evcc, dt_util.utcnow().timestamp(), end_seen=False)
         elif st.session is None and evcc == "C":
             # Started while the car was charging: no change to "charging" will come.
             self._start_session()
@@ -1465,7 +1482,11 @@ class FordEvEngine(PricingMixin):
             session.fallback_kwh += missing
             session.fallback_open += missing
 
-    def _finalise_session(self, to: str, end_ts: float, solar_at_end: float | None = None) -> None:
+    def _finalise_session(
+        self, to: str, end_ts: float, solar_at_end: float | None = None, end_seen: bool = True
+    ) -> None:
+        """Close the session. Without end_seen, end_ts is when its end was noticed, not when it
+        ended: its duration and average power are not known."""
         st = self.state
         session = st.session
         st.pending_session_end = None
@@ -1494,22 +1515,26 @@ class FordEvEngine(PricingMixin):
         start = dt_util.as_local(dt_util.utc_from_timestamp(session.start_ts))
         end = dt_util.as_local(dt_util.utc_from_timestamp(end_ts))
         duration_s = max(end_ts - session.start_ts, 0.0)
-        duration_min = int(duration_s // 60)
-        avg_kw = kwh / (duration_s / 3600) if duration_s >= MIN_SESSION_POWER_S and kwh > 0 else None
+        duration_min: int | None = int(duration_s // 60) if end_seen else None
+        avg_kw = kwh / (duration_s / 3600) if end_seen and duration_s >= MIN_SESSION_POWER_S and kwh > 0 else None
         power_txt = f" at {avg_kw:.1f} kW" if avg_kw is not None else ""
+        if duration_min is not None:
+            when = f"{start:%d.%m %H:%M}-{end:%H:%M} ({duration_min // 60}h{duration_min % 60:02d})"
+        else:
+            when = f"{start:%d.%m %H:%M}-? (ended while Home Assistant was stopped, seen {end:%d.%m %H:%M})"
         location = "home" if session.home else "away"
         start_soc_txt = f"{session.start_soc:.0f}" if session.start_soc is not None else "?"
         end_soc_txt = f"{end_soc:.0f}" if end_soc is not None else "?"
-        summary = (
-            f"{start:%d.%m %H:%M}-{end:%H:%M} ({duration_min // 60}h{duration_min % 60:02d}), "
-            f"{start_soc_txt}% -> {end_soc_txt}%, +{kwh:.1f} kWh{power_txt}, {location}"
-        )
+        summary = f"{when}, {start_soc_txt}% -> {end_soc_txt}%, +{kwh:.1f} kWh{power_txt}, {location}"
         if price is not None:
             summary += f", {cost:.2f} {self.hass.config.currency}"
 
         data = {
             "start": start.isoformat(),
             "end": end.isoformat(),
+            # False when the session ended while Home Assistant was stopped: "end" is when that
+            # was noticed, and the duration and average power are not known.
+            "end_seen": end_seen,
             "duration_min": duration_min,
             "start_soc": session.start_soc,
             "end_soc": end_soc,
@@ -2039,8 +2064,12 @@ class FordEvEngine(PricingMixin):
         if last:
             end = dt_util.parse_datetime(str(last.get("end", "")))
             if end is not None and dt_util.utcnow() - end <= LAST_SESSION_MAX_AGE:
+                end_soc = last.get("end_soc")
+                # Full now, but the session ended below full (the rest came downhill): its energy
+                # is not a full battery's, so no capacity sample or start from the charger.
+                ended_full = end_soc is not None and end_soc >= SOC_FULL
                 return (
-                    last.get("kwh"),
+                    last.get("kwh") if ended_full else None,
                     last.get("start_soc"),
                     last.get("model_soc_at_start"),
                     (last.get("estimated_kwh") or 0.0) > 0,
