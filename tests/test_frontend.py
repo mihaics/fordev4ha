@@ -29,8 +29,8 @@ async def test_module_url_registered_when_frontend_loaded(hass):
     digest = hashlib.sha256(STRATEGY_FILE.read_bytes()).hexdigest()[:8]
     card_digest = hashlib.sha256(CARD_FILE.read_bytes()).hexdigest()[:8]
     assert add.call_args_list == [
-        call(hass, f"{STRATEGY_URL}?v=0.6.0-{digest}"),
-        call(hass, f"{CARD_URL}?v=0.6.0-{card_digest}"),
+        call(hass, f"{STRATEGY_URL}?v=0.6.1-{digest}"),
+        call(hass, f"{CARD_URL}?v=0.6.1-{card_digest}"),
     ]
 
 
