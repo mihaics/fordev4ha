@@ -7,7 +7,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 
 DOMAIN = "ford_ev"
-VERSION = "0.6.8"
+VERSION = "0.6.9"
 FCQ_DOMAIN = "fordconnect_query"
 FCQ_URL = "https://github.com/marq24/ha-fordconnect-query"
 
