@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event, async_track_time_change
@@ -232,6 +232,8 @@ class FordEvEngine(PricingMixin):
         if self.config.get(CONF_SOLAR_POWER_ENTITY):
             self._unsubs.append(async_track_state_change_event(self.hass, solar_entities, self._on_solar_change))
         self._unsubs.append(async_track_time_change(self.hass, self._on_midnight, hour=0, minute=0, second=5))
+        # Home Assistant stopping does not unload the entry: keep the solar surplus added up to now.
+        self._unsubs.append(self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._on_ha_stop))
         self._unsubs.append(async_track_time_change(self.hass, self._on_forecast_time, minute=7, second=0))
         soc = state_number(self.fcq_state("soc"))
         if soc is not None and soc >= SOC_FULL:
@@ -276,6 +278,12 @@ class FordEvEngine(PricingMixin):
         self._solar_flush(dt_util.utcnow().timestamp())
         await self._store.async_save(self.state.to_dict())
         await self.trip_log.async_flush()
+
+    @callback
+    def _on_ha_stop(self, _event: Event) -> None:
+        """Add up the solar surplus to the stop; the delayed save is written at the final write."""
+        self._solar_flush(dt_util.utcnow().timestamp())
+        self.save()
 
     def save(self) -> None:
         """Save soon."""

@@ -2,6 +2,7 @@
 drive, and the solar share of a counter step whose surplus changes within it."""
 
 import pytest
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE, EVENT_HOMEASSISTANT_STOP
 from homeassistant.util import dt as dt_util
 
 from custom_components.ford_ev import accounting
@@ -214,3 +215,16 @@ async def test_surplus_of_a_step_stored_before_its_levels(hass, fcq, freezer, ha
 def test_levels_stored_by_0_6_8_take_the_exact_energy():
     st = EngineState.from_dict({"solar_kwh": 0.000233, "solar_profile": {"0.3": 3.3166}})
     assert st.solar_profile == {"0.3": [pytest.approx(3.3166), pytest.approx(0.000233)]}
+
+
+async def test_surplus_up_to_a_shutdown_is_kept(hass, fcq, freezer, hass_storage):
+    hass.states.async_set("sensor.pv", "1300", {"unit_of_measurement": "W"})  # 1 kW above the base load
+    entry = await async_setup_ford_ev(hass, fcq, options={"price_fixed": 0.30, "solar_power_entity": "sensor.pv"})
+    await fcq.set("elvehcharging", "CHARGING", {"chargerEnergyOutput": 0.0, **AC})
+    await advance(hass, freezer, 600)
+    await fcq.set("evccstatus", "C")
+    await advance(hass, freezer, 1800)  # the production sensor does not change meanwhile
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+    assert hass_storage[f"ford_ev.{entry.entry_id}"]["data"]["solar_kwh"] == pytest.approx(0.5)
