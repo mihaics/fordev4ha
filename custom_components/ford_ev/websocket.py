@@ -57,12 +57,13 @@ def _engine(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
 )
 @callback
 def ws_trips(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Trips that ended in [start, end), oldest first (epoch seconds)."""
+    """Trips that ended in [start, end), oldest first (epoch seconds), with the addresses known."""
     engine = _engine(hass, connection, msg)
     if engine is None:
         return
-    log = engine.trip_log
-    connection.send_result(msg["id"], {"trips": log.query(msg.get("start"), msg.get("end")), "revision": log.revision})
+    log, places = engine.trip_log, engine.places
+    trips = [places.annotate(r) for r in log.query(msg.get("start"), msg.get("end"))]
+    connection.send_result(msg["id"], {"trips": trips, "revision": log.revision})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "ford_ev/trip_index", vol.Required("device_id"): str})

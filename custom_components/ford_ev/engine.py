@@ -47,6 +47,7 @@ from .const import (
 )
 from .discovery import FcqVehicle
 from .periods import PERIODS, period_start, roll_periods, seed_long_periods, set_distance_start
+from .places import Places
 from .pricing import SOLAR_WINDOW_MAX_S, PricingMixin
 from .range_model import (
     FALLBACK_TEMP_C,
@@ -157,6 +158,7 @@ class FordEvEngine(PricingMixin):
         self.first_start = False
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self.trip_log = TripLog(hass, entry.entry_id)
+        self.places = Places(hass, entry, self.trip_log, self.config)
         self._key_of = {entity_id: key for key, entity_id in vehicle.entities.items()}
         self._last_valid: dict[str, str] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -200,6 +202,7 @@ class FordEvEngine(PricingMixin):
             self.state = EngineState.from_dict(data)
         # Before anything can add a trip: recovering a trip after a restart does.
         await self.trip_log.async_load()
+        await self.places.async_load()
         self._loaded = True
 
     async def async_start(self) -> None:
@@ -284,6 +287,9 @@ class FordEvEngine(PricingMixin):
             self._amend_trip_distance(odometer)
         self.save()
         self.notify_listeners()
+        # After the trips recovered above; open trip log cards reload (an option may have changed).
+        self.places.async_start()
+        self.trip_log.notify()
         await self.async_refresh_forecast()
 
     def _open_downtime_record(self) -> None:
@@ -381,6 +387,7 @@ class FordEvEngine(PricingMixin):
         self._solar_flush(dt_util.utcnow().timestamp())
         await self._store.async_save(self.state.to_dict())
         await self.trip_log.async_flush()
+        await self.places.async_stop()
 
     @callback
     def _on_ha_stop(self, _event: Event) -> None:

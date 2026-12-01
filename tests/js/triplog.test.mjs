@@ -12,6 +12,7 @@ import {
   periodKey,
   periodRange,
   placeLabel,
+  showsAddress,
   styleUrl,
   toCsv,
   tripsGeoJson,
@@ -73,6 +74,30 @@ test("places are named by the smallest zone, else by coordinates", () => {
   assert.equal(placeLabel(null, ZONES), "Unknown place");
 });
 
+test("outside every zone a looked-up address replaces the coordinates", () => {
+  assert.equal(placeLabel(ELSEWHERE, ZONES, "Main Street 1, Springfield"), "Main Street 1, Springfield");
+  assert.equal(placeLabel(ELSEWHERE, ZONES, null), "10.2000, 20.2000");
+  // A zone created after the lookup wins.
+  assert.equal(placeLabel(OFFICE, ZONES, "Main Street 1, Springfield"), "Office");
+  assert.equal(placeLabel(null, ZONES, "Main Street 1, Springfield"), "Unknown place");
+});
+
+test("filter matches an address", () => {
+  const t = trip(ts(2026, 11, 28, 8), 10, 5, { from: HOME, to: ELSEWHERE, from_addr: null, to_addr: "Main Street 1, Springfield" });
+  assert.ok(matchesFilter(t, "springf", ZONES));
+  assert.ok(matchesFilter(t, "home", ZONES));
+  assert.ok(!matchesFilter(t, "10.2000", ZONES));
+});
+
+test("attribution only when an address is shown", () => {
+  const plain = trip(ts(2026, 11, 28, 8), 10, 5, { from: HOME, to: ELSEWHERE });
+  const inZone = trip(ts(2026, 11, 28, 9), 10, 5, { from: HOME, to: OFFICE, to_addr: "Office Road 2" });
+  const viaStop = trip(ts(2026, 11, 28, 10), 10, 5, { from: HOME, to: HOME, via: [ELSEWHERE], via_addr: ["Main Street 1"] });
+  assert.ok(!showsAddress([plain, inZone], ZONES));
+  assert.ok(!showsAddress([{ ...plain, via: [ELSEWHERE], via_addr: [null] }], ZONES));
+  assert.ok(showsAddress([plain, viaStop], ZONES));
+});
+
 test("filter matches start or end place", () => {
   const t = trip(ts(2026, 11, 28, 8), 10, 5, { from: HOME, to: OFFICE });
   assert.ok(matchesFilter(t, "offi", ZONES));
@@ -115,6 +140,11 @@ test("csv has a header and one row per trip, oldest first, quoting fields", () =
   assert.match(lines[1], /,Unknown place,Office,/);
   assert.match(lines[2], /,Home,"10\.2000, 20\.2000",10,20,10\.2,20\.2,7\.0,/);
   assert.match(toCsv([trip(ts(2026, 11, 28), 10, 16.09344)], ZONES, "mi"), /distance_mi[\s\S]*,10\.0,/);
+});
+
+test("csv names places by their address, quoting line breaks", () => {
+  const csv = toCsv([trip(ts(2026, 11, 28, 8), 10, 5, { from: HOME, to: ELSEWHERE, to_addr: "Shop\rName, Main Street 1" })], ZONES);
+  assert.match(csv.split("\n")[1], /,Home,"Shop\rName, Main Street 1",10,20,10\.2,20\.2,/);
 });
 
 test("vehicles are found by their last trip sensor", () => {

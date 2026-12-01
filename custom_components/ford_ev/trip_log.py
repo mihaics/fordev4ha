@@ -143,6 +143,8 @@ class TripLog:
         self._ends: list[float] = []
         # Changes on every change, also across restarts, so a page can tell its copy is stale.
         self.revision = dt_util.utcnow().timestamp()
+        # Called on every change of the records (not when only the revision is bumped).
+        self._listeners: list[Callable[[], None]] = []
 
     async def async_load(self) -> None:
         """Read the stored log."""
@@ -201,10 +203,21 @@ class TripLog:
         return [[r["end"], r["km"]] for r in self.records]
 
     def changed(self) -> None:
-        """Save soon and tell subscribers."""
-        self.revision = max(dt_util.utcnow().timestamp(), self.revision + 0.001)
+        """Save soon and tell listeners and subscribers."""
         self._store.async_delay_save(self._data, SAVE_DELAY_S)
+        for listener in list(self._listeners):
+            listener()
+        self.notify()
+
+    def notify(self) -> None:
+        """A new revision for subscribers (open cards reload), without a change of the records."""
+        self.revision = max(dt_util.utcnow().timestamp(), self.revision + 0.001)
         async_dispatcher_send(self.hass, signal_trip_log(self.entry_id), self.revision)
+
+    def add_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
+        """Call listener() on every change of the records; returns the function that removes it."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener) if listener in self._listeners else None
 
     def _data(self) -> dict[str, Any]:
         return {"trips": self.records}

@@ -24,6 +24,7 @@ from .discovery import async_discover_vehicles, async_get_vehicle
 from .engine import FordEvConfigEntry, FordEvEngine, FordEvRuntime
 from .periods import PERIODS
 from .state import STORAGE_VERSION
+from .places import async_remove_places
 from .trip_log import async_remove_trip_log
 from .units import to_km
 from .websocket import async_register_websocket
@@ -189,8 +190,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: FordEvConfigEntry) -> bo
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: FordEvConfigEntry) -> None:
-    """Delete what was stored for the vehicle, the trip log with its positions included."""
+    """Delete what was stored for the vehicle, the trip log with its positions and addresses included."""
     await async_remove_trip_log(hass, entry.entry_id)
+    await async_remove_places(hass, entry.entry_id)
     await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_remove()
 
 

@@ -10,7 +10,17 @@ from homeassistant.core import HomeAssistant
 from .const import merged_config
 from .engine import FordEvConfigEntry
 
-TO_REDACT = {"vin", "notify_services", "notify_entities", "dashboard_path", "device_id", "trip_start_pos", "trip_via"}
+TO_REDACT = {
+    "vin",
+    "notify_services",
+    "notify_entities",
+    "dashboard_path",
+    "device_id",
+    "trip_start_pos",
+    "trip_via",
+    # A self-hosted server's address can name a home domain or hold a password.
+    "geocode_url",
+}
 REDACTED = "**REDACTED**"
 
 

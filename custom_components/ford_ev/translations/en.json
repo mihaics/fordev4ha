@@ -66,7 +66,9 @@
           "house_load_entity": "House power sensor",
           "fuel_co2_kg_l": "CO2 per litre of fuel",
           "grid_co2_g_kwh": "CO2 per kWh of electricity",
-          "calibrate_at_target": "Calibrate at the charge target"
+          "calibrate_at_target": "Calibrate at the charge target",
+          "reverse_geocode": "Show addresses in the trip log",
+          "geocode_url": "Address server (Nominatim)"
         },
         "data_description": {
           "notify_services": "For example mobile_app_ followed by your phone name. Leave empty to send no notifications; the event entities still fire.",
@@ -87,12 +89,15 @@
           "house_load_entity": "Power the house uses without the car. When set, it replaces the fixed base load.",
           "fuel_co2_kg_l": "Optional, in kg per litre, for the fuel of the car to compare with. With the next field and the fuel car consumption, a sensor shows the CO2 saved.",
           "grid_co2_g_kwh": "Optional, in g per kWh, for the electricity you charge with.",
-          "calibrate_at_target": "Also calibrate the range model when a charge reaches a charge target below 100 %, using the car's state of charge. Only for batteries whose state of charge is reliable below 100 %; leave off for LFP."
+          "calibrate_at_target": "Also calibrate the range model when a charge reaches a charge target below 100 %, using the car's state of charge. Only for batteries whose state of charge is reliable below 100 %; leave off for LFP.",
+          "reverse_geocode": "Looks up the street address of trip positions outside your zones on the address server below; positions in a zone keep the zone's name and are never sent. Each place is looked up once, at most one request a second (OpenStreetMap's server: one every 2 seconds, 200 a day).",
+          "geocode_url": "A server with the Nominatim API. Empty means OpenStreetMap's public server (https://nominatim.openstreetmap.org), used under its usage policy; or your own Nominatim."
         }
       }
     },
     "error": {
-      "temperature_source_required": "Choose an outside temperature sensor, a weather entity, or both."
+      "temperature_source_required": "Choose an outside temperature sensor, a weather entity, or both.",
+      "invalid_geocode_url": "Enter an http:// or https:// address, or leave the field empty."
     }
   },
   "selector": {

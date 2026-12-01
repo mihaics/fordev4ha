@@ -89,6 +89,8 @@ Open **Settings > Devices & services > Ford EV > Configure**. The integration re
 | Fuel car consumption | none | Litres per 100 km of a combustion car to compare with. When set, the **Saved vs fuel** sensor is created. |
 | Fuel price entity / fixed fuel price | none | Price per litre, as entity or fixed value. |
 | CO2 per litre of fuel / CO2 per kWh of electricity | none | Your own figures, in kg per litre and g per kWh. With both and the fuel car consumption set, the **CO2 saved vs fuel** sensor is created. |
+| Show addresses in the trip log | off | Looks up the street address of trip positions outside your zones; see [Addresses](#addresses). |
+| Address server | OpenStreetMap's Nominatim | `https://nominatim.openstreetmap.org`, or the address of your own Nominatim server. |
 | Calibrate at the charge target | off | Also calibrate the range model when a charge reaches a charge target below 100 %. The car's state of charge then says how far from full the battery is, so use it only where that figure is reliable below 100 %; leave it off for LFP batteries. |
 | Unlocked / open alert delay | 10 min | How long the car must stay unlocked, or a door or window open, before you are notified. |
 | Plug-in reminder time | 21:00 | When to check whether the car needs plugging in. |
@@ -198,7 +200,7 @@ The dashboard is regenerated every time it is opened, so new entities appear on 
 The **Trips** view of the dashboard lists every trip the integration has seen, newest first, grouped by the day it ended (a trip across midnight belongs to the next day):
 
 - **Browse by date.** Choose **Day**, **Week**, **Month**, **Year** or **All**. The arrows go to the previous or next period that has trips, the date field jumps to any date, **Newest** goes back to the latest trip, and selecting a day's heading shows that day. The period's totals are shown above the list: trips, distance, driving time, energy, consumption and cost.
-- **Each trip** shows its start and end time, where it started and ended, distance, duration, energy, consumption, cost and outside temperature. A place is named after the Home Assistant zone it is in (Settings > Areas, labels & zones > Zones); elsewhere it is shown as coordinates.
+- **Each trip** shows its start and end time, where it started and ended, distance, duration, energy, consumption, cost and outside temperature. A place is named after the Home Assistant zone it is in (Settings > Areas, labels & zones > Zones); elsewhere it is shown by its street address when [addresses](#addresses) are on, else as coordinates.
 - **Select a trip** to see it on the map and open its details: battery level and odometer at the start and end, average speed, the range model's estimate, and links that open the start, the end or a route between them in OpenStreetMap or Google Maps. Selecting a trip on the map selects it in the list.
 - **Filter by place** and **CSV** download the trips shown.
 
@@ -218,7 +220,16 @@ device_id: <Ford EV device id>   # optional with one vehicle
 map_style: positron              # optional
 ```
 
-The log keeps the last 10,000 trips. Trips recorded before version 0.6.0 are taken over from the last 50 the integration kept, without positions. Places are not looked up with any outside service.
+The log keeps the last 10,000 trips. Trips recorded before version 0.6.0 are taken over from the last 50 the integration kept, without positions.
+
+### Addresses
+
+With **Show addresses in the trip log** on (off by default, see [Options](#options)), a place outside your zones is shown by its street address, for example `City Hall, Main Street 1, Springfield`, in the list, the details, the map, the place filter and the CSV download. Coordinates stay where no address is known: the option is off, the place has not been looked up yet, the server could not be reached, or it has no address there.
+
+- **What is sent.** Only the position, rounded to about 11 m, of a trip's start, end or stop outside every zone. A position in a zone, Home above all, keeps the zone's name and is never sent; make your Home zone large enough to cover where you park near home.
+- **How often.** Each place is looked up once and kept (a place without an address is asked again after 30 days), so a place you park at again is not asked again. One request at a time, at most one a second; on OpenStreetMap's server one every 2 seconds and at most 200 a day. When the option is turned on, the places of the trips already logged are looked up first, newest first; a long log takes several days on OpenStreetMap's server.
+- **Which server.** By default OpenStreetMap's public [Nominatim](https://nominatim.org) server, a free service run by volunteers on donated servers, used under its [usage policy](https://operations.osmfoundation.org/policies/nominatim/): at most one request per second for all users of an application together, an identifying user agent, results cached, no bulk or systematic lookups, and the attribution "© OpenStreetMap contributors", which the trip log shows. The integration follows these rules; when the server refuses or is overloaded, it waits (a day after a refusal) and shows coordinates meanwhile. To look up as many places as you like, run your own Nominatim server and set its address in **Address server**.
+- Addresses come from [OpenStreetMap](https://www.openstreetmap.org/copyright) data (ODbL) and are as complete as the map is: house numbers are often missing.
 
 ## Notifications and events
 
@@ -355,9 +366,9 @@ Entity IDs follow the pattern `<platform>.ev_<entity name>`, for example `sensor
 
 ## Privacy
 
-- No vehicle data leaves your Home Assistant. The integration only reads FordConnect Query's entities and your temperature and weather entities. The trip log's map loads OpenFreeMap tiles in your browser (no account, no cookies); the links in a trip's details open the position in OpenStreetMap or Google Maps only when you select them.
-- The trip log is stored in Home Assistant's `.storage` folder. Only users who may read the vehicle's FordConnect Query tracker can see it, and it is deleted when the integration entry is removed.
-- **Download diagnostics** (on the integration's page) removes the VIN, entity IDs that contain it, your notification targets and the positions of an open trip; the trip log itself is not included.
+- No vehicle data leaves your Home Assistant, unless you turn on [addresses](#addresses): the trip positions outside your zones are then sent, one at a time, to the address server (OpenStreetMap's Nominatim by default). The integration only reads FordConnect Query's entities and your temperature and weather entities. The trip log's map loads OpenFreeMap tiles in your browser (no account, no cookies); the links in a trip's details open the position in OpenStreetMap or Google Maps only when you select them.
+- The trip log and the addresses looked up are stored in Home Assistant's `.storage` folder. Only users who may read the vehicle's FordConnect Query tracker can see them, and they are deleted when the integration entry is removed. Turning addresses off stops lookups and hides the addresses; the ones looked up stay stored until the entry is removed.
+- **Download diagnostics** (on the integration's page) removes the VIN, entity IDs that contain it, your notification targets, the address server and the positions of an open trip; the trip log and the addresses are not included.
 
 ## Troubleshooting
 

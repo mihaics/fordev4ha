@@ -1,7 +1,7 @@
 {
   "domain": "ford_ev",
   "name": "Ford EV",
-  "after_dependencies": ["frontend"],
+  "after_dependencies": ["frontend", "zone"],
   "codeowners": ["@mihaics"],
   "config_flow": true,
   "dependencies": ["http", "websocket_api"],

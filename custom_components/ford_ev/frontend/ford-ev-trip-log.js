@@ -127,16 +127,29 @@ export function zoneOf(pos, zones) {
   return best;
 }
 
-export function placeLabel(pos, zones) {
+// The zone's name, else the street address looked up by the integration, else the coordinates.
+export function placeLabel(pos, zones, address) {
   if (!pos) return "Unknown place";
   const zone = zoneOf(pos, zones);
-  return zone ? zone.name : `${pos[0].toFixed(4)}, ${pos[1].toFixed(4)}`;
+  if (zone) return zone.name;
+  return address || `${pos[0].toFixed(4)}, ${pos[1].toFixed(4)}`;
 }
 
 export function matchesFilter(trip, text, zones) {
   const q = (text || "").trim().toLowerCase();
   if (!q) return true;
-  return [trip.from, trip.to].some((p) => placeLabel(p, zones).toLowerCase().includes(q));
+  return [
+    [trip.from, trip.from_addr],
+    [trip.to, trip.to_addr],
+  ].some(([p, a]) => placeLabel(p, zones, a).toLowerCase().includes(q));
+}
+
+// Whether any of the trips shows a looked-up address (it then needs OpenStreetMap's attribution).
+export function showsAddress(trips, zones) {
+  const shown = (pos, addr) => Boolean(pos && addr && !zoneOf(pos, zones));
+  return trips.some(
+    (t) => shown(t.from, t.from_addr) || shown(t.to, t.to_addr) || (t.via || []).some((p, i) => shown(p, t.via_addr?.[i])),
+  );
 }
 
 export const osmPoint = (p) => `https://www.openstreetmap.org/?mlat=${p[0]}&mlon=${p[1]}#map=17/${p[0]}/${p[1]}`;
@@ -222,7 +235,7 @@ export function groupByDay(trips) {
 
 function csvField(value) {
   const s = value == null ? "" : String(value);
-  return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  return /[",\r\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 export function toCsv(trips, zones, unit = "km") {
@@ -237,7 +250,7 @@ export function toCsv(trips, zones, unit = "km") {
   ];
   for (const t of [...trips].sort((a, b) => a.end - b.end)) {
     rows.push([
-      iso(t.start), iso(t.end), placeLabel(t.from, zones), placeLabel(t.to, zones),
+      iso(t.start), iso(t.end), placeLabel(t.from, zones, t.from_addr), placeLabel(t.to, zones, t.to_addr),
       t.from?.[0], t.from?.[1], t.to?.[0], t.to?.[1], (t.km * factor).toFixed(1), t.min,
       t.kwh?.toFixed(2), t.kwh != null && t.km >= 5 ? ((t.kwh / t.km) * 100).toFixed(1) : "",
       t.cost?.toFixed(2), t.speed, t.temp, t.soc_start, t.soc_end, t.odo_start, t.odo_end, t.backfill ? "yes" : "",
@@ -477,12 +490,14 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       }
       const result = await this._hass.callWS(msg);
       if (request !== this._request) return; // a newer period was asked for meanwhile
+      const shown = this._tripsPeriod;
       this._trips = result.trips;
       this._tripsPeriod = period;
       this._tripsFile = file;
       this._error = null;
       if (this._selected !== null && !this._trips.some((t) => t.id === this._selected)) this._selected = null;
-      this._fitPending = true;
+      // A new period is fitted on the map; the same one reloaded (new addresses, a new trip) keeps the view.
+      if (period !== shown) this._fitPending = true;
       this._render();
     }
 
@@ -739,13 +754,17 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
         html.push("</div>");
       }
       if (visible.length > this._limit) html.push(`<button class="more" data-act="more">Show more</button>`);
+      if (showsAddress(visible, this._zones)) {
+        html.push(`<div class="note">Addresses © <a href="https://www.openstreetmap.org/copyright" target="_blank"
+          rel="noopener noreferrer">OpenStreetMap contributors</a></div>`);
+      }
       this._listEl.innerHTML = html.join("");
     }
 
     _tripHtml(t) {
       const zones = this._zones;
       const when = t.start != null ? `${t.start_approx ? "~" : ""}${this._time(t.start)}–${this._time(t.end)}` : `–${this._time(t.end)}`;
-      const route = `${escapeHtml(placeLabel(t.from, zones))} → ${escapeHtml(placeLabel(t.to, zones))}`;
+      const route = `${escapeHtml(placeLabel(t.from, zones, t.from_addr))} → ${escapeHtml(placeLabel(t.to, zones, t.to_addr))}`;
       const stats = [this._dist(t.km)];
       if (t.min != null) stats.push(this._duration(t.min));
       if (t.kwh != null) {
@@ -765,17 +784,20 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
     _detailsHtml(t) {
       const zones = this._zones;
       const link = (href, text) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;
-      const end = (label, color, ts, pos, soc, odo) => {
+      const end = (label, color, ts, pos, addr, soc, odo) => {
         const bits = [`<span class="dot" style="background:${color}"></span>${label}${ts != null ? ` ${this._time(ts)}` : ""}`];
-        bits.push(escapeHtml(placeLabel(pos, zones)));
+        bits.push(escapeHtml(placeLabel(pos, zones, addr)));
         if (soc != null) bits.push(`battery ${this._num(soc, 0)} %`);
         if (odo != null) bits.push(`odometer ${this._dist(odo)}`);
         if (pos) bits.push(`${link(osmPoint(pos), "OpenStreetMap")} ${link(googlePoint(pos), "Google Maps")}`);
         return `<div>${bits.join(" · ")}</div>`;
       };
-      const lines = [end("Start", START_COLOR, t.start, t.from, t.soc_start, t.odo_start)];
-      if (t.via?.length) lines.push(`<div>Stops seen on the way: ${t.via.map((p) => escapeHtml(placeLabel(p, zones))).join(", ")}</div>`);
-      lines.push(end("End", END_COLOR, t.end, t.to, t.soc_end, t.odo_end));
+      const lines = [end("Start", START_COLOR, t.start, t.from, t.from_addr, t.soc_start, t.odo_start)];
+      if (t.via?.length) {
+        const stops = t.via.map((p, i) => escapeHtml(placeLabel(p, zones, t.via_addr?.[i])));
+        lines.push(`<div>Stops seen on the way: ${stops.join("; ")}</div>`);
+      }
+      lines.push(end("End", END_COLOR, t.end, t.to, t.to_addr, t.soc_end, t.odo_end));
       const more = [];
       if (t.speed != null) more.push(`average ${this._num(this._unit() === "mi" ? t.speed / KM_PER_MI : t.speed, 0)} ${this._unit()}/h`);
       if (t.pred != null) more.push(`range model ${this._num(t.pred, 1)} kWh${t.kwh != null ? `, measured ${this._num(t.kwh, 1)} kWh` : ""}`);
@@ -886,7 +908,7 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       const zones = this._zones;
       const visible = this._visible();
       const label = (t) =>
-        `${t.start != null ? this._time(t.start) + " " : ""}${placeLabel(t.from, zones)} → ${placeLabel(t.to, zones)}, ${this._dist(t.km)}`;
+        `${t.start != null ? this._time(t.start) + " " : ""}${placeLabel(t.from, zones, t.from_addr)} → ${placeLabel(t.to, zones, t.to_addr)}, ${this._dist(t.km)}`;
       const data = tripsGeoJson(visible, this._selected, label);
       source.setData(data);
       if (!this._fitPending) return;

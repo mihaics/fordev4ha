@@ -45,6 +45,11 @@ CONF_WEEKLY_DAY = "weekly_day"
 CONF_WEEKLY_TIME = "weekly_time"
 CONF_STALE_UNAVAILABLE_H = "stale_unavailable_h"
 CONF_STALE_NO_UPDATE_H = "stale_no_update_h"
+CONF_REVERSE_GEOCODE = "reverse_geocode"
+CONF_GEOCODE_URL = "geocode_url"
+
+# OpenStreetMap's public Nominatim server; its usage policy: https://operations.osmfoundation.org/policies/nominatim/
+DEFAULT_GEOCODE_URL = "https://nominatim.openstreetmap.org"
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
@@ -77,6 +82,8 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     CONF_WEEKLY_TIME: "20:00:00",
     CONF_STALE_UNAVAILABLE_H: 2,
     CONF_STALE_NO_UPDATE_H: 48,
+    CONF_REVERSE_GEOCODE: False,
+    CONF_GEOCODE_URL: DEFAULT_GEOCODE_URL,
 }
 
 

@@ -21,6 +21,7 @@ from .const import (
     CONF_FUEL_PRICE_ENTITY,
     CONF_FUEL_CO2,
     CONF_FUEL_PRICE_FIXED,
+    CONF_GEOCODE_URL,
     CONF_GRID_CO2,
     CONF_HOUSE_LOAD_ENTITY,
     CONF_ICE_CONSUMPTION,
@@ -33,6 +34,7 @@ from .const import (
     CONF_PUBLIC_PRICE_ENTITY,
     CONF_PUBLIC_PRICE_FIXED,
     CONF_REMINDER_TIME,
+    CONF_REVERSE_GEOCODE,
     CONF_SOLAR_POWER_ENTITY,
     CONF_SOLAR_PRICE_ENTITY,
     CONF_SOLAR_PRICE_FIXED,
@@ -49,6 +51,7 @@ from .const import (
     merged_config,
 )
 from .discovery import FcqVehicle, async_discover_vehicles
+from .places import normalize_geocode_url
 
 DEFAULT_WEATHER = "weather.forecast_home"
 
@@ -178,13 +181,18 @@ class FordEvOptionsFlow(OptionsFlowWithReload):
         """Single options form."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            if _has_temperature_source(user_input):
+            url = normalize_geocode_url(user_input.get(CONF_GEOCODE_URL))
+            if url is None:
+                errors[CONF_GEOCODE_URL] = "invalid_geocode_url"
+            elif not _has_temperature_source(user_input):
+                errors["base"] = "temperature_source_required"
+            else:
                 data = dict(user_input)
                 for key in _CLEARABLE:
                     data.setdefault(key, None)
                 data.setdefault(CONF_DASHBOARD_PATH, "")
+                data[CONF_GEOCODE_URL] = url
                 return self.async_create_entry(data=data)
-            errors["base"] = "temperature_source_required"
 
         current = {**merged_config(self.config_entry), **(user_input or {})}
         services = sorted(s for s in self.hass.services.async_services_for_domain("notify") if s != "send_message")
@@ -242,6 +250,10 @@ class FordEvOptionsFlow(OptionsFlowWithReload):
                     selector.SelectSelectorConfig(options=list(WEEKDAYS), translation_key="weekday")
                 ),
                 vol.Required(CONF_WEEKLY_TIME, default=current[CONF_WEEKLY_TIME]): _TIME,
+                vol.Required(CONF_REVERSE_GEOCODE, default=current[CONF_REVERSE_GEOCODE]): selector.BooleanSelector(),
+                _suggested(CONF_GEOCODE_URL, current): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.URL)
+                ),
                 vol.Required(CONF_STALE_UNAVAILABLE_H, default=current[CONF_STALE_UNAVAILABLE_H]): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=1, max=48, step=1, unit_of_measurement="h", mode=selector.NumberSelectorMode.BOX)
                 ),
