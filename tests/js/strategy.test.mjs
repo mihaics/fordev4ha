@@ -179,3 +179,21 @@ test("costs section leaves out sensors a vehicle does not have", () => {
   const refs = referencedEntities(buildDashboard(hass, {}));
   assert.ok(![...refs].some((e) => e.endsWith("_savings")));
 });
+
+test("car and model keep the same order and names on every comparison graph", () => {
+  const view = buildDashboard(fakeHass(1), {}).views[0];
+  const graphs = view.sections.flatMap((s) => s.cards).filter((c) => c.type.endsWith("-graph") && / vs /.test(c.title));
+  assert.deepEqual(graphs.map((g) => g.title), ["Range: car vs model", "SoC: car vs model", "Range at 100 %: car vs model"]);
+  for (const g of graphs) assert.deepEqual(g.entities.map((e) => e.name), ["Car", "Model"], g.title);
+});
+
+test("the range summary shows a reading without a value as -, not 0", () => {
+  const view = buildDashboard(fakeHass(1), {}).views[0];
+  const range = view.sections.flatMap((s) => s.cards).find((c) => c.type === "markdown" && c.content.includes("**Now:**"));
+  assert.doesNotMatch(range.content, /float\(0\)/);
+  assert.doesNotMatch(range.content, /'on' if is_state/);
+  for (const key of ["outside_temperature", "climate_setpoint", "model_consumption", "model_soc"]) {
+    assert.match(range.content, new RegExp(`has_value\\('sensor\\.ford_ev_car_1_${key}'\\)`), key);
+  }
+  assert.match(range.content, /has_value\('sensor\.fcq_car1_soc'\)/);
+});

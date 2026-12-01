@@ -335,7 +335,7 @@ Entity IDs follow the pattern `<platform>.ev_<entity name>`, for example `sensor
 | Cost to charge to target | Cost of charging from the current level to the charge target, at the home price at home and the public price elsewhere; while charging, where the session is billed. The battery energy is divided by the measured charging efficiency (100 % until a session has measured it), and the losses are added. Attributes: kWh from the charger, kWh into the battery, efficiency, location. |
 | Saved vs fuel | What the distance driven would have cost in fuel, minus the driving cost. Only with a fuel car consumption set. Attributes: week, month, year. |
 | Saved by solar | Solar energy charged times the difference between the home price and the solar kWh price at the time it was charged. Only with a solar power sensor. Attributes: week, month, year. |
-| CO2 saved vs fuel | kg of CO2 the distance driven would have emitted from fuel, minus those of the electricity used (energy used plus AC losses). Only with the fuel car consumption and both CO2 figures set. Attributes: week, month, year. |
+| CO2 saved vs fuel | kg of CO2 the distance driven would have emitted from fuel, minus those of the electricity used (the energy used over the measured charging efficiency, plus AC losses). Only with the fuel car consumption and both CO2 figures set. Attributes: week, month, year. |
 
 **Range model**
 

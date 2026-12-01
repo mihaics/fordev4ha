@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 
 import {
   adjacentWithTrips,
+  csvFileName,
   dayKey,
   findTripVehicles,
   groupByDay,
   matchesFilter,
   parseDayKey,
+  periodKey,
   periodRange,
   placeLabel,
   styleUrl,
@@ -158,4 +160,17 @@ test("driving time sums the trips' elapsed time, rounded once", () => {
   const trips = Array.from({ length: 40 }, (_, i) => trip(ts(2026, 11, 2 + (i % 20), 8 + Math.floor(i / 20)), 8.5, 5, { min: 8 }));
   assert.equal(totals(trips).min, 340);
   assert.equal(totals([trip(ts(2026, 11, 28, 8), 30, 10, { start: null })]).min, 30);
+});
+
+test("trips fetched for one period are told apart from the next one's, and their CSV is named after them", () => {
+  const may = new Date(2026, 4, 20);
+  const june = new Date(2026, 5, 3);
+  assert.equal(periodKey("month", may), "month:2026-05-01");
+  assert.notEqual(periodKey("month", may), periodKey("month", june));
+  assert.equal(periodKey("month", may), periodKey("month", new Date(2026, 4, 1)));
+  assert.notEqual(periodKey("day", may), periodKey("month", may));
+  assert.equal(periodKey("all", may), "all:all");
+  assert.equal(csvFileName("month", may), "trips-2026-05-01-month.csv");
+  assert.equal(csvFileName("week", may, 1), "trips-2026-05-18-week.csv");
+  assert.equal(csvFileName("all", may), "trips-all-all.csv");
 });

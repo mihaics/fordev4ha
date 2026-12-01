@@ -71,22 +71,28 @@ function entitiesCard(title, rows) {
   return items.length ? { type: "entities", title, entities: items } : null;
 }
 
+// Jinja: a reading rounded, with its unit, or "-" while it has no value. A genuine 0 stays 0.
+// `unit` is literal text, or null for the entity's own unit.
+export function reading(id, digits, unit = null) {
+  const text = unit === null ? `~ ' ' ~ state_attr('${id}', 'unit_of_measurement')` : unit ? `~ '${unit}'` : "";
+  return `{{ (states('${id}') | float | round(${digits})) ${text} if has_value('${id}') and states('${id}') | is_number else '-' }}`;
+}
+
 function rangeMarkdown(o, f) {
-  const num = (id, digits) => `{{ states('${id}') | float(0) | round(${digits}) }}`;
-  const unit = (id) => `{{ state_attr('${id}', 'unit_of_measurement') }}`;
   const attr = (id, a) => `{{ state_attr('${id}', '${a}') }}`;
-  const carSoc = f.soc ? `, car ${num(f.soc, 0)} %` : "";
+  const carSoc = f.soc ? `, car ${reading(f.soc, 0, " %")}` : "";
+  const climate = `{{ states('${o.climate_on}') if states('${o.climate_on}') in ['on', 'off'] else '-' }}`;
   return `{% set cal = states('${o.calibrations}') | int(0) %}{% if cal == 0 %}**Not calibrated yet: charge to 100 % once.**
 
-{% endif %}**Now:** ${num(o.outside_temperature, 1)} ${unit(o.outside_temperature)}, climate {{ 'on' if is_state('${o.climate_on}', 'on') else 'off' }} at ${num(o.climate_setpoint, 1)} ${unit(o.climate_setpoint)}, average ${attr(o.model_consumption, "average_speed")} km/h.
-**Consumption:** ${num(o.model_consumption, 1)} kWh/100 km (driving ${attr(o.model_consumption, "driving")}, climate ${attr(o.model_consumption, "climate")}).
-**Battery level:** model ${num(o.model_soc, 0)} %${carSoc}.
+{% endif %}**Now:** ${reading(o.outside_temperature, 1)}, climate ${climate} at ${reading(o.climate_setpoint, 1)}, average ${attr(o.model_consumption, "average_speed")} km/h.
+**Consumption:** ${reading(o.model_consumption, 1, " kWh/100 km")} (driving ${attr(o.model_consumption, "driving")}, climate ${attr(o.model_consumption, "climate")}).
+**Battery level:** model ${reading(o.model_soc, 0, " %")}${carSoc}.
 
 | Outside | Range at 100 % | kWh/100 km |
 |---:|---:|---:|
 {% for r in state_attr('${o.model_range_full}', 'by_temperature') or [] %}| {{ r.t }} °C | {{ r.km }} km | {{ r.kwh100 }} |
 {% endfor %}
-**Calibrations:** {{ cal }}, last {{ as_timestamp(states('${o.last_calibration}'), 0) | timestamp_custom('%d.%m %H:%M') if states('${o.last_calibration}') not in ['unknown', 'unavailable'] else 'never' }}. Drive x${num(o.drive_factor, 2)}, climate x${num(o.climate_factor, 2)}, last error {{ states('${o.cycle_error}') | float(0) | round(1) if states('${o.cycle_error}') not in ['unknown', 'unavailable'] else '-' }} %.
+**Calibrations:** {{ cal }}, last {{ as_timestamp(states('${o.last_calibration}'), 0) | timestamp_custom('%d.%m %H:%M') if states('${o.last_calibration}') not in ['unknown', 'unavailable'] else 'never' }}. Drive x${reading(o.drive_factor, 2, "")}, climate x${reading(o.climate_factor, 2, "")}, last error ${reading(o.cycle_error, 1, " %")}.
 {% set capest = state_attr('${o.last_calibration}', 'capacity_estimate_kwh') %}{% if capest %}**Capacity estimate:** {{ capest | round(1) }} kWh at the charger.
 {% endif %}**This cycle:** ${attr(o.calibrations, "cycle_km")} km, ${attr(o.calibrations, "cycle_charged_kwh")} kWh charged{% set refill = state_attr('${o.calibrations}', 'cycle_refill_kwh') %}{% if refill %} ({{ refill | round(1) }} kWh of it to fill the battery from where it was at setup){% endif %}, model ${attr(o.calibrations, "cycle_model_kwh")} kWh.`;
 }
@@ -236,9 +242,11 @@ export function buildView(vehicle) {
         o.model_soc ? { entity: o.model_soc, name: "Model" } : null,
       ]),
       o.model_consumption ? { type: "markdown", content: rangeMarkdown(o, f) } : null,
-      statistics("Range at 100 %: model vs car", [
-        o.model_range_full ? { entity: o.model_range_full, name: "Model" } : null,
+      // Car first, model second, like the two graphs above: the palette's first and second colours
+      // mean the same on all three.
+      statistics("Range at 100 %: car vs model", [
         o.car_full_range ? { entity: o.car_full_range, name: "Car" } : null,
+        o.model_range_full ? { entity: o.model_range_full, name: "Model" } : null,
       ], "mean", "day", 90, "line"),
       statistics("Learned factors", [
         o.drive_factor ? { entity: o.drive_factor, name: "Drive" } : null,

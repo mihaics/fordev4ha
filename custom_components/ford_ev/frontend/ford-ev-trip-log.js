@@ -66,6 +66,18 @@ export function periodRange(mode, anchor, firstWeekday = 1) {
   }
 }
 
+// Which period a list of trips was fetched for: the mode and the day the period starts.
+export function periodKey(mode, anchor, firstWeekday = 1) {
+  const { start } = periodRange(mode, anchor, firstWeekday);
+  return `${mode}:${start ? dayKey(start) : "all"}`;
+}
+
+// File name of the CSV of a period's trips.
+export function csvFileName(mode, anchor, firstWeekday = 1) {
+  const { start } = periodRange(mode, anchor, firstWeekday);
+  return `trips-${start ? dayKey(start) : "all"}-${mode}.csv`;
+}
+
 // The day of the nearest trip before (dir < 0) or after (dir > 0) the period shown; null when there is none.
 // ends: end times of all trips in ms, ascending.
 export function adjacentWithTrips(mode, anchor, dir, ends, firstWeekday = 1) {
@@ -333,6 +345,10 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       this._anchor = startOfDay(new Date());
       this._filter = "";
       this._trips = [];
+      // The period the trips were fetched for (periodKey) and their CSV file name: until the trips of
+      // the period shown arrive, none are shown or exported.
+      this._tripsPeriod = null;
+      this._tripsFile = null;
       this._ends = [];
       this._zones = [];
       this._selected = null;
@@ -450,7 +466,10 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
 
     async _loadTrips() {
       const request = ++this._request;
-      const { start, end } = periodRange(this._mode, this._anchor, this._firstWeekday());
+      const weekday = this._firstWeekday();
+      const period = periodKey(this._mode, this._anchor, weekday);
+      const file = csvFileName(this._mode, this._anchor, weekday);
+      const { start, end } = periodRange(this._mode, this._anchor, weekday);
       const msg = { type: "ford_ev/trips", device_id: this._vehicle.deviceId };
       if (start) {
         msg.start = start.getTime() / 1000;
@@ -459,6 +478,8 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       const result = await this._hass.callWS(msg);
       if (request !== this._request) return; // a newer period was asked for meanwhile
       this._trips = result.trips;
+      this._tripsPeriod = period;
+      this._tripsFile = file;
       this._error = null;
       if (this._selected !== null && !this._trips.some((t) => t.id === this._selected)) this._selected = null;
       this._fitPending = true;
@@ -475,7 +496,13 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       return first === "sunday" ? 0 : first === "saturday" ? 6 : 1;
     }
 
+    // The trips held are those of the period shown (not of the one before, while it loads).
+    _current() {
+      return this._tripsPeriod === periodKey(this._mode, this._anchor, this._firstWeekday());
+    }
+
     _visible() {
+      if (!this._current()) return [];
       return this._trips.filter((t) => matchesFilter(t, this._filter, this._zones));
     }
 
@@ -678,7 +705,7 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       prev.disabled = !all && !adjacentWithTrips(this._mode, this._anchor, -1, this._ends, weekday);
       next.disabled = !all && !adjacentWithTrips(this._mode, this._anchor, 1, this._ends, weekday);
       root.querySelector('[data-act="date"]').value = dayKey(this._anchor);
-      root.querySelector('[data-act="csv"]').disabled = !this._trips.length;
+      root.querySelector('[data-act="csv"]').disabled = !this._current() || !this._trips.length;
       const visible = this._visible();
       root.querySelector(".totals").textContent = visible.length ? this._summary(totals(visible), { coverage: true }) : "";
       this._renderList();
@@ -692,7 +719,8 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       }
       const visible = this._visible();
       if (!visible.length) {
-        const text = this._revision === null ? "Loading…" : this._trips.length ? "No trip matches the filter." : "No trips in this period.";
+        const loading = this._revision === null || !this._current();
+        const text = loading ? "Loading…" : this._trips.length ? "No trip matches the filter." : "No trips in this period.";
         this._listEl.innerHTML = `<div class="empty">${text}</div>`;
         return;
       }
@@ -875,11 +903,12 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
     }
 
     _downloadCsv() {
+      if (!this._current()) return; // the trips of the period shown have not arrived yet
       const csv = toCsv(this._visible(), this._zones, this._unit());
       const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
       const a = document.createElement("a");
       a.href = url;
-      a.download = `trips-${this._mode === "all" ? "all" : dayKey(periodRange(this._mode, this._anchor, this._firstWeekday()).start)}-${this._mode}.csv`;
+      a.download = this._tripsFile;
       this.shadowRoot.appendChild(a);
       a.click();
       a.remove();

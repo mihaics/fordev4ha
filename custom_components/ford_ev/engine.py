@@ -29,6 +29,7 @@ from .accounting import (
     price_charge,
     seed_price,
     solar_at_power,
+    used_share,
 )
 from .const import (
     CONF_BATTERY_KWH,
@@ -101,6 +102,14 @@ SAME_UPDATE_S = 5.0
 _INVALID = (STATE_UNKNOWN, STATE_UNAVAILABLE, "Unsupported")
 # What the car's charging status says while it charges.
 _CHARGING = ("IN_PROGRESS", "CHARGING")
+# Energy owed while its price has no value. Each has two tracking amounts in the same entry, of the
+# same billed kWh: kept_<key> is still in the battery, open_<key> was used by the open trip; the rest
+# was used before. Entries stored before 0.6.18 have none until they owe more.
+_OWED_ENERGY = ("grid_kwh", "solar_kwh", "public_kwh")
+
+
+def _tracking(key: str) -> bool:
+    return key.startswith(("kept_", "open_"))
 
 
 def signal_update(entry_id: str) -> str:
@@ -421,6 +430,9 @@ class FordEvEngine(PricingMixin):
         st.battery_value = energy * price
         st.driving_cost = st.soc.energy_used * price
         st.parked_cost = st.parked_energy * price
+        if st.trip_cost_start is not None and st.trip_energy_start is not None:
+            # A trip is open: its cost is measured from here, so energy used before it stays out.
+            st.trip_cost_start = st.trip_energy_start * price
         for snap in st.periods.snapshots.values():
             snap.values["driving_cost"] = snap.values.get("energy_used", st.soc.energy_used) * price
             snap.values["parked_cost"] = snap.values.get("parked_energy", st.parked_energy) * price
@@ -698,7 +710,28 @@ class FordEvEngine(PricingMixin):
             energy_before = max((before.last_soc or 0.0) - before.regen_credit, 0.0) / 100 * self.capacity_kwh
             cost, st.battery_value = consume_value(st.battery_value, energy_before, used)
             st.driving_cost += cost
+            self._use_owed(used_share(energy_before, used))
         self._book_used(used, cost)
+
+    def _use_owed(self, share: float) -> None:
+        """A drop took this share of every kWh in the battery, also of energy whose price is owed."""
+        st = self.state
+        on_trip = st.trip_cost_start is not None
+        for entry in st.unpriced:
+            for key in _OWED_ENERGY:
+                kept = entry.get(f"kept_{key}")
+                if not kept or kept <= 0:
+                    continue
+                used = kept * share
+                entry[f"kept_{key}"] = kept - used
+                if on_trip:
+                    entry[f"open_{key}"] = entry.get(f"open_{key}", 0.0) + used
+
+    def _end_owed_trip(self) -> None:
+        """A trip starts or closes: what the last one used of owed energy is now simply used before."""
+        for entry in self.state.unpriced:
+            for key in _OWED_ENERGY:
+                entry.pop(f"open_{key}", None)
 
     def _book_used(self, used: float, cost: float, counted: bool = True) -> None:
         """Book energy used to the trip, to the last trip when reported late, or to parking.
@@ -1155,8 +1188,19 @@ class FordEvEngine(PricingMixin):
         if st.battery_value is not None:
             st.battery_value += cost
 
-    def _owe(self, kind: str, amounts: dict[str, float], session_ts: float | None = None) -> None:
-        """Add to what is owed for energy of the open session (or of none) while a price has no value."""
+    def _owe(
+        self,
+        kind: str,
+        amounts: dict[str, float],
+        session_ts: float | None = None,
+        kept: dict[str, float] | None = None,
+        opened: dict[str, float] | None = None,
+    ) -> None:
+        """Add to what is owed for energy of the open session (or of none) while a price has no value.
+
+        New energy is all in the battery, unless kept / opened say how much of it still is and how
+        much the open trip used (energy handed over from another entry).
+        """
         st = self.state
         owner = session_ts if session_ts is not None else (st.session.start_ts if st.session is not None else None)
         entry = next((e for e in st.unpriced if e["kind"] == kind and e.get("session") == owner), None)
@@ -1164,21 +1208,44 @@ class FordEvEngine(PricingMixin):
             entry = {"kind": kind, "session": owner}
             st.unpriced.append(entry)
         for key, value in amounts.items():
+            if key in _OWED_ENERGY:
+                if f"kept_{key}" not in entry:
+                    # Stored before 0.6.18, without tracking: all of it counts as still in the battery.
+                    entry[f"kept_{key}"] = entry.get(key, 0.0)
+                entry[f"kept_{key}"] += kept.get(key, 0.0) if kept is not None else value
+                if opened and opened.get(key):
+                    entry[f"open_{key}"] = entry.get(f"open_{key}", 0.0) + opened[key]
             entry[key] = entry.get(key, 0.0) + value
         if self._owed_now is not None:
             self._owed_now.append((kind, dict(amounts)))
 
     def _move_owed(self, kind: str, amounts: dict[str, float], to_session: float) -> None:
-        """Hand amounts owed without a session to a session that adopted their energy."""
+        """Hand amounts owed without a session to a session that adopted their energy.
+
+        What is still in the battery goes along first, then what the open trip used; the rest of the
+        amount was used before, there as here.
+        """
         st = self.state
         entry = next((e for e in st.unpriced if e["kind"] == kind and e.get("session") is None), None)
         if entry is None:
             return
+        kept: dict[str, float] = {}
+        opened: dict[str, float] = {}
         for key, value in amounts.items():
             entry[key] = entry.get(key, 0.0) - value
-        if not any(abs(v) > 1e-9 for k, v in entry.items() if k not in ("kind", "session")):
+            if key not in _OWED_ENERGY:
+                continue
+            if f"kept_{key}" not in entry:
+                kept[key] = value  # stored before 0.6.18: all in the battery
+                continue
+            kept[key] = min(value, max(entry[f"kept_{key}"], 0.0))
+            entry[f"kept_{key}"] -= kept[key]
+            opened[key] = min(value - kept[key], max(entry.get(f"open_{key}", 0.0), 0.0))
+            if opened[key]:
+                entry[f"open_{key}"] -= opened[key]
+        if not any(abs(v) > 1e-9 for k, v in entry.items() if k not in ("kind", "session") and not _tracking(k)):
             st.unpriced.remove(entry)
-        self._owe(kind, amounts, to_session)
+        self._owe(kind, amounts, to_session, kept, opened)
 
     @staticmethod
     def _owed_kwh(entry: dict[str, Any]) -> float:
@@ -1196,13 +1263,17 @@ class FordEvEngine(PricingMixin):
         done = False
         for entry in list(st.unpriced):
             cost = 0.0
+            # Also at a price of zero: what was owed is settled, and the session says so.
+            priced = False
             if entry["kind"] == "home":
                 if entry.get("grid_kwh") and price is not None:
-                    cost += entry.pop("grid_kwh") * price
+                    cost += self._settle_owed(entry, "grid_kwh", price)
+                    priced = True
                 elif no_grid_price:
-                    entry.pop("grid_kwh", None)
+                    self._drop_owed(entry, "grid_kwh")
                 if entry.get("solar_kwh") and solar_price is not None:
-                    cost += entry.pop("solar_kwh") * solar_price
+                    cost += self._settle_owed(entry, "solar_kwh", solar_price)
+                    priced = True
                 if entry.get("savings_grid_kwh") and price is not None:
                     entry["savings"] = entry.get("savings", 0.0) + entry.pop("savings_grid_kwh") * price
                 if entry.get("savings_solar_kwh") and solar_price is not None:
@@ -1217,29 +1288,70 @@ class FordEvEngine(PricingMixin):
                     done = True
                 st.cost_home += cost
             elif entry.get("public_kwh") and public is not None:
-                cost = entry.pop("public_kwh") * public
+                cost = self._settle_owed(entry, "public_kwh", public)
+                priced = True
                 st.cost_public += cost
             elif public is None and not self.public_price_waiting():
-                entry.pop("public_kwh", None)
-            if cost:
-                self._add_cost(cost)
+                self._drop_owed(entry, "public_kwh")
+            if priced:
+                st.cost += cost
                 self._settle_in_session(entry.get("session"), cost)
                 done = True
-            if not any(v for k, v in entry.items() if k not in ("kind", "session")):
+            if not any(v for k, v in entry.items() if k not in ("kind", "session") and not _tracking(k)):
                 st.unpriced.remove(entry)
-            elif entry.get("session") is not None:
+            if entry.get("session") is not None:
                 self._report_unpriced(entry["session"])
         return done
 
+    def _settle_owed(self, entry: dict[str, Any], key: str, unit_price: float) -> float:
+        """Price one owed amount: what is still in the battery adds to its value, what was used
+        adds to the cost of driving. Returns the cost.
+
+        The open trip takes the part it used; a part used before it stays out of it. A trip closed
+        before the price arrived keeps the cost it was logged with.
+        """
+        st = self.state
+        owed = entry.pop(key)
+        kept, opened = entry.pop(f"kept_{key}", None), entry.pop(f"open_{key}", 0.0)
+        cost = owed * unit_price
+        if st.battery_value is None:
+            # Valued later, at the average paid: this cost is part of it.
+            return cost
+        if kept is None:
+            # Stored before 0.6.18: where its energy went is not known.
+            st.battery_value += cost
+            return cost
+        on_trip = st.trip_cost_start is not None
+        in_battery = kept * unit_price
+        by_trip = opened * unit_price if on_trip else 0.0
+        before = cost - in_battery - by_trip
+        st.battery_value += in_battery
+        st.driving_cost += by_trip + before
+        if on_trip:
+            st.trip_cost_start += before
+        return cost
+
+    @staticmethod
+    def _drop_owed(entry: dict[str, Any], key: str) -> None:
+        """Forget an owed amount whose price is no longer configured."""
+        for name in (key, f"kept_{key}", f"open_{key}"):
+            entry.pop(name, None)
+
     def _settle_in_session(self, owner: float | None, cost: float) -> None:
-        """Put a late-priced cost in the session it belongs to, and out of any other that is open."""
+        """Put a late-priced cost in the session it belongs to, and out of any other that is open.
+
+        The last session's cost, price per kWh and summary change together, also at a price of zero.
+        """
         st = self.state
         if st.session is not None and owner != st.session.start_ts:
             st.session.cost_at_start += cost
         last = st.last_session
         if owner is not None and last is not None and last.get("start_ts") == owner:
             last["cost"] = round((last.get("cost") or 0.0) + cost, 2)
-            self._report_unpriced(owner)
+            kwh = last.get("kwh") or 0.0
+            last["price_per_kwh"] = round(last["cost"] / kwh, 3) if kwh > 0 else None
+            if all(last.get(k) is not None for k in ("start", "end", "kwh", "location")):
+                last["summary"] = self._session_summary(last, with_cost=True)
 
     def _report_unpriced(self, owner: float) -> None:
         last = self.state.last_session
@@ -1530,19 +1642,9 @@ class FordEvEngine(PricingMixin):
         duration_s = max(end_ts - session.start_ts, 0.0)
         duration_min: int | None = int(duration_s // 60) if end_seen else None
         avg_kw = kwh / (duration_s / 3600) if end_seen and duration_s >= MIN_SESSION_POWER_S and kwh > 0 else None
-        power_txt = f" at {avg_kw:.1f} kW" if avg_kw is not None else ""
-        if duration_min is not None:
-            when = f"{start:%d.%m %H:%M}-{end:%H:%M} ({duration_min // 60}h{duration_min % 60:02d})"
-        else:
-            when = f"{start:%d.%m %H:%M}-? (ended while Home Assistant was stopped, seen {end:%d.%m %H:%M})"
         location = "home" if session.home else "away"
-        start_soc_txt = f"{session.start_soc:.0f}" if session.start_soc is not None else "?"
-        end_soc_txt = f"{end_soc:.0f}" if end_soc is not None else "?"
-        summary = f"{when}, {start_soc_txt}% -> {end_soc_txt}%, +{kwh:.1f} kWh{power_txt}, {location}"
-        if price is not None:
-            summary += f", {cost:.2f} {self.hass.config.currency}"
 
-        data = {
+        data: dict[str, Any] = {
             "start": start.isoformat(),
             "end": end.isoformat(),
             # False when the session ended while Home Assistant was stopped: "end" is when that
@@ -1564,11 +1666,11 @@ class FordEvEngine(PricingMixin):
             "target": target,
             "range_km": state_km(self.fcq_state("elveh")),
             "model_soc_at_start": session.model_soc_at_start,
-            "summary": summary,
             "start_ts": session.start_ts,
             # Energy charged while a configured price had no value: its cost is not in "cost" yet.
             "unpriced_kwh": round(sum(self._owed_kwh(e) for e in st.unpriced if e.get("session") == session.start_ts), 3),
         }
+        data["summary"] = self._session_summary(data, with_cost=price is not None)
         if kwh > 0:
             st.sessions_count += 1
             st.sessions_kwh += kwh
@@ -1592,6 +1694,24 @@ class FordEvEngine(PricingMixin):
             self._calibrate(end_ts, end_deficit=(100 - end_soc) / 100 * self.capacity_kwh)
         self.notify_listeners()
         self.save()
+
+    def _session_summary(self, data: dict[str, Any], with_cost: bool) -> str:
+        """Text of a closed session, from its record: when it closes, and again when a late price
+        gives it its cost."""
+        start, end = dt_util.parse_datetime(data["start"]), dt_util.parse_datetime(data["end"])
+        duration_min = data.get("duration_min")
+        if duration_min is not None:
+            when = f"{start:%d.%m %H:%M}-{end:%H:%M} ({duration_min // 60}h{duration_min % 60:02d})"
+        else:
+            when = f"{start:%d.%m %H:%M}-? (ended while Home Assistant was stopped, seen {end:%d.%m %H:%M})"
+        start_soc, end_soc, avg_kw = data.get("start_soc"), data.get("end_soc"), data.get("avg_kw")
+        start_soc_txt = f"{start_soc:.0f}" if start_soc is not None else "?"
+        end_soc_txt = f"{end_soc:.0f}" if end_soc is not None else "?"
+        power_txt = f" at {avg_kw:.1f} kW" if avg_kw is not None else ""
+        summary = f"{when}, {start_soc_txt}% -> {end_soc_txt}%, +{data['kwh']:.1f} kWh{power_txt}, {data['location']}"
+        if with_cost:
+            summary += f", {data['cost']:.2f} {self.hass.config.currency}"
+        return summary
 
     def _session_efficiency(
         self, session: ChargingSession, end_soc: float | None, kwh: float, battery_kwh: float
@@ -1721,6 +1841,7 @@ class FordEvEngine(PricingMixin):
                 )
                 st.trip_energy_start = st.soc.energy_used
                 st.trip_cost_start = st.driving_cost
+                self._end_owed_trip()
                 st.trip_regen = st.trip_extra_kwh = st.trip_extra_cost = 0.0
                 st.trip_start_pos = position_of(self.fcq_state("tracker"))
                 st.trip_start_soc = self.current_soc()
@@ -1776,6 +1897,7 @@ class FordEvEngine(PricingMixin):
         st = self.state
         energy_start, cost_start = st.trip_energy_start, st.trip_cost_start
         st.trip_energy_start = st.trip_cost_start = None
+        self._end_owed_trip()
         # With the regeneration earlier trips left in the credit that this one used.
         extra_kwh, extra_cost, regen = st.trip_extra_kwh, st.trip_extra_cost, st.trip_regen
         st.trip_extra_kwh = st.trip_extra_cost = st.trip_regen = 0.0

@@ -121,6 +121,13 @@ def charger_increment(last_reading: float | None, reading: float) -> float:
     return reading
 
 
+def used_share(energy_before_kwh: float, used_kwh: float) -> float:
+    """Share of the battery's energy that used_kwh takes out of it: of every kWh in it alike."""
+    if used_kwh <= 0:
+        return 0.0
+    return 1.0 if energy_before_kwh <= 0 else min(used_kwh / energy_before_kwh, 1.0)
+
+
 def consume_value(value: float, energy_before_kwh: float, used_kwh: float) -> tuple[float, float]:
     """Cost of used_kwh taken from a battery that held energy_before_kwh worth value.
 
@@ -130,8 +137,7 @@ def consume_value(value: float, energy_before_kwh: float, used_kwh: float) -> tu
     """
     if value == 0 or used_kwh <= 0:
         return 0.0, value
-    share = 1.0 if energy_before_kwh <= 0 else min(used_kwh / energy_before_kwh, 1.0)
-    cost = value * share
+    cost = value * used_share(energy_before_kwh, used_kwh)
     return cost, value - cost
 
 

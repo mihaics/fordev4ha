@@ -622,14 +622,17 @@ def _fuel_savings_attrs(engine: FordEvEngine) -> dict[str, Any]:
 def _co2_savings_in(engine: FordEvEngine, period: str) -> float | None:
     """kg of CO2 the same distance would have emitted from fuel, minus those of the electricity used.
 
-    The electricity is the energy used plus the AC charging losses, at the grid figure set in
-    the options; the fuel is the comparison car's consumption at the figure per litre set there.
+    The electricity is what the meter billed for the energy used: the battery's kWh over the
+    charging efficiency measured so far (100 % until a session has measured it), plus the AC
+    charging losses, like the charge to target. It is valued at the grid figure set in the
+    options; the fuel is the comparison car's consumption at the figure per litre set there.
     """
     consumption, fuel, grid = engine.ice_consumption(), engine.config.get(CONF_FUEL_CO2), engine.config.get(CONF_GRID_CO2)
     km, used = _in_period(engine, period, "odometer"), _in_period(engine, period, "energy_used")
     if consumption is None or fuel is None or grid is None or km is None or used is None:
         return None
-    return km * consumption / 100 * float(fuel) - used * (1 + engine.loss_pct(False) / 100) * float(grid) / 1000
+    billed = used / (engine.charging_efficiency() or 1.0) * (1 + engine.loss_pct(False) / 100)
+    return km * consumption / 100 * float(fuel) - billed * float(grid) / 1000
 
 
 def _solar_savings_in(engine: FordEvEngine, period: str | None) -> float | None:
