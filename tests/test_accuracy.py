@@ -331,7 +331,7 @@ async def test_weekly_summary_covers_the_time_since_the_last_one(hass, fcq, free
     entry = await async_setup_ford_ev(hass, fcq, options={**OPTS, "price_fixed": 1.0, "ac_loss_pct": 0})
     await fcq.set("odometer", "1100")
     await advance(hass, freezer, 15)
-    assert calls[0].data["message"].startswith("100 km")
+    assert "(7 days): 100 km" in calls[0].data["message"]  # the calendar week so far, Monday to Sunday
     assert engine_of(entry).state.summary_totals["odometer"] == 1100
     # 50 km on Sunday evening belong to the old calendar week, 50 km to the new one.
     await fcq.set("odometer", "1150")
@@ -339,7 +339,7 @@ async def test_weekly_summary_covers_the_time_since_the_last_one(hass, fcq, free
     await fcq.set("odometer", "1200")
     await advance(hass, freezer, 86400)
     summaries = [c.data["message"] for c in calls if c.data["title"] == "Weekly summary"]
-    assert summaries[1].startswith("100 km")
+    assert "(7 days): 100 km" in summaries[1]
 
 
 async def test_past_charge_before_the_last_summary_is_not_in_the_next_one(hass, fcq, freezer):
@@ -627,7 +627,7 @@ async def test_weekly_summary_compares_with_the_one_before(hass, fcq, freezer):
     await advance(hass, freezer, 7 * 86400)
     summaries = [c.data["message"] for c in calls if c.data["title"] == "Weekly summary"]
     assert "Before:" not in summaries[0]
-    assert "Before: 100 km, 9.0 kWh/100 km." in summaries[1]
+    assert "Before: 100 km in 7 days, 9.0 kWh/100 km." in summaries[1]
 
 
 async def test_options_flow_saves_the_house_power_sensor(hass, fcq):

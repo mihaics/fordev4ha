@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
 # Longest stretch of solar production credited to one charger reading.
 SOLAR_WINDOW_MAX_S = 7200
+# Prices a charge is billed at, followed over time: a step is priced at those in effect while it charged.
+PRICE_KINDS = ("home", "solar", "public")
 _PRICE_ENTITY_KEYS = (CONF_PRICE_ENTITY, CONF_PUBLIC_PRICE_ENTITY, CONF_SOLAR_PRICE_ENTITY, CONF_FUEL_PRICE_ENTITY)
 
 
@@ -64,11 +66,74 @@ class PricingMixin:
         return float(fixed) if fixed is not None else None
 
     def _record_prices(self) -> bool:
-        """Remember the value of every price entity. True when one changed."""
+        """Remember the value of every price entity, and when each charging price changed. True when
+        anything changed."""
         before = dict(self.state.last_prices)
         for entity_key in _PRICE_ENTITY_KEYS:
             self._configured_price(entity_key, "")
-        return self.state.last_prices != before
+        noted = self._note_prices(dt_util.utcnow().timestamp())
+        return self.state.last_prices != before or noted
+
+    def _charging_price(self, kind: str) -> float | None:
+        """The price now of a kWh charged: "home" (grid), "solar" or "public"."""
+        if kind == "home":
+            return self.price()
+        if kind == "solar":
+            return self.known_solar_price()
+        return self.public_price()
+
+    def _note_prices(self, now_ts: float) -> bool:
+        """Add each charging price that changed to its history. True when one did."""
+        history = self.state.price_history
+        noted = False
+        for kind in PRICE_KINDS:
+            value = self._charging_price(kind)
+            if value is None:
+                continue
+            points = history.setdefault(kind, [])
+            if not points or points[-1][1] != value:
+                points.append([now_ts, value])
+                noted = True
+        return self._prune_prices(now_ts) or noted
+
+    def _prune_prices(self, now_ts: float) -> bool:
+        """Drop prices no charge can still need: before the open session, else before the longest
+        step priced over its time. The last price before then stays: it was in effect then."""
+        keep_from = now_ts - SOLAR_WINDOW_MAX_S
+        if self.state.session is not None:
+            keep_from = min(keep_from, self.state.session.start_ts)
+        pruned = False
+        for points in self.state.price_history.values():
+            first = 0
+            while first + 1 < len(points) and points[first + 1][0] <= keep_from:
+                first += 1
+            if first:
+                del points[:first]
+                pruned = True
+        return pruned
+
+    def _window_price(self, kind: str, since: float | None, until: float | None) -> float | None:
+        """The price of a kWh charged at a steady power from since to until: the prices in effect
+        over that time, each for its share of it. None while the price has no value (owed)."""
+        current = self._charging_price(kind)
+        points = self.state.price_history.get(kind) or []
+        if current is None or since is None or until is None or until <= since or not points:
+            return current
+        value = points[0][1]
+        for ts, price in points:
+            if ts > since:
+                break
+            value = price
+        total, t = 0.0, since
+        for ts, price in points:
+            if ts <= since:
+                continue
+            if ts >= until:
+                break
+            total += value * (ts - t)
+            t, value = ts, price
+        total += value * (until - t)
+        return total / (until - since)
 
     def price(self) -> float | None:
         """Electricity price per kWh at home.
@@ -208,15 +273,21 @@ class PricingMixin:
         self._solar_last_ts = now_ts
         self._solar_kw = self.solar_surplus_kw() or 0.0
 
-    def _solar_take(self, kwh: float) -> None:
-        """Solar energy of the step used by an estimate: the next counter step cannot use it again."""
+    def _solar_take(self, kwh: float) -> dict[str, list[float]]:
+        """Solar energy of the step used by an estimate: the next counter step cannot use it again.
+
+        Returns the part taken, per power level, for the session that used it.
+        """
         st = self.state
         before = st.solar_kwh
         st.solar_kwh = max(before - kwh, 0.0)
+        taken: dict[str, list[float]] = {}
         if before > 0 and st.solar_profile:
             # The surplus left, at the same power levels.
             share = st.solar_kwh / before
-            st.solar_profile = {level: [s * share, kwh * share] for level, (s, kwh) in st.solar_profile.items()}
+            taken = {level: [s * (1 - share), e * (1 - share)] for level, (s, e) in st.solar_profile.items()}
+            st.solar_profile = {level: [s * share, e * share] for level, (s, e) in st.solar_profile.items()}
+        return taken
 
     @callback
     def _on_solar_change(self, _event: Event[EventStateChangedData]) -> None:
@@ -245,7 +316,8 @@ class PricingMixin:
             # Not followed over the whole step (a restart): the power now, for the step.
             seconds = min(elapsed, SOLAR_WINDOW_MAX_S)
             kw = self.solar_surplus_kw() or 0.0
-            return kw * seconds / 3600, {solar_level(kw): [seconds, kw * seconds / 3600]}, seconds
+            # The surplus now, for at most that long; uncapped, over the whole time it covers.
+            return kw * seconds / 3600, {solar_level(kw): [seconds, kw * seconds / 3600]}, seconds if capped else elapsed
         self._solar_flush(now_ts)
         share = min(1.0, SOLAR_WINDOW_MAX_S / elapsed) if capped else 1.0
         profile = {level: [s * share, kwh * share] for level, (s, kwh) in (self.state.solar_profile or {}).items()}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
@@ -28,7 +28,7 @@ from .const import (
 )
 from .engine import FordEvEngine, signal_event
 from .notify import async_send
-from .periods import period_value
+from .periods import period_start, period_value
 from .units import state_km, state_number
 
 EVENT_TYPES: dict[str, list[str]] = {
@@ -340,7 +340,17 @@ class AlertManager:
         used = week("energy_used")
         driving_cost = amount("driving_cost")
         consumption = used / km * 100 if km >= 10 else None
-        engine.state.summary_totals = {**totals, "ts": dt_util.utcnow().timestamp(), "last_km": km}
+        # The days it covers: seven, unless a summary was missed (Home Assistant stopped) or the
+        # day was changed. Nothing is scaled: the figures are those of the whole span.
+        local_now = dt_util.as_local(now)
+        if since is not None and since.get("ts") is not None:
+            start = dt_util.as_local(dt_util.utc_from_timestamp(since["ts"])).date()
+            days = max(1, round((now.timestamp() - since["ts"]) / 86400))
+        else:
+            snap = periods.snapshots.get("week")
+            start = date.fromisoformat(snap.start) if snap is not None else period_start("week", local_now)
+            days = max(1, (local_now.date() - start).days + 1)
+        engine.state.summary_totals = {**totals, "ts": now.timestamp(), "last_km": km, "last_days": days}
         if consumption is not None:
             engine.state.summary_totals["last_consumption"] = consumption
         engine.save()
@@ -348,12 +358,16 @@ class AlertManager:
             "report",
             "weekly_summary",
             {
+                "start": start.isoformat(),
+                "end": local_now.date().isoformat(),
+                "days": days,
                 "km": km,
                 "energy_used": used,
                 "consumption": consumption,
                 # The summary before this one, to compare with.
                 "previous_km": since.get("last_km") if since else None,
                 "previous_consumption": since.get("last_consumption") if since else None,
+                "previous_days": since.get("last_days") if since else None,
                 "charger_energy": week("charger_energy"),
                 "charger_energy_home": week("charger_energy_home"),
                 "cost": week("cost"),
@@ -404,6 +418,10 @@ def _num(value: Any, fmt: str = ".0f") -> str:
     return format(value, fmt) if isinstance(value, int | float) else "?"
 
 
+def _days(n: int) -> str:
+    return f"{n} day" if n == 1 else f"{n} days"
+
+
 def build_notification(event_type: str, data: dict[str, Any], currency: str) -> tuple[str, str]:
     """Title and message for an event: short and neutral."""
     if event_type in ("charging_complete", "charging_stopped_early"):
@@ -448,7 +466,11 @@ def build_notification(event_type: str, data: dict[str, Any], currency: str) -> 
             return "Night activity", f"Ignition {data.get('state')} at {data.get('time')}."
         return "Night activity", f"Left home at {data.get('time')}."
     if event_type == "weekly_summary":
-        message = f"{_num(data.get('km'))} km, {_num(data.get('energy_used'), '.1f')} kWh used"
+        message = ""
+        if data.get("start") and data.get("end") and data.get("days") is not None:
+            start, end = date.fromisoformat(data["start"]), date.fromisoformat(data["end"])
+            message = f"{start:%d.%m}-{end:%d.%m} ({_days(data['days'])}): "
+        message += f"{_num(data.get('km'))} km, {_num(data.get('energy_used'), '.1f')} kWh used"
         if data.get("consumption") is not None:
             message += f" ({_num(data['consumption'], '.1f')} kWh/100 km)"
         message += (
@@ -463,6 +485,8 @@ def build_notification(event_type: str, data: dict[str, Any], currency: str) -> 
             message += "."
         if data.get("previous_km") is not None:
             message += f" Before: {_num(data['previous_km'])} km"
+            if data.get("previous_days") is not None:
+                message += f" in {_days(data['previous_days'])}"
             if data.get("previous_consumption") is not None:
                 message += f", {_num(data['previous_consumption'], '.1f')} kWh/100 km"
             message += "."

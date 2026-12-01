@@ -94,6 +94,18 @@ class RangeModelState:
     odo_accounted: float | None = None
     trip_start_ts: float | None = None
     trip_start_temp: float | None = None
+    # The last trip accounted, for distance the odometer reports after it: the average speed
+    # before it, its time (None when not usable) and its km. None after anything else.
+    last_speed_before: float | None = None
+    last_hours: float | None = None
+    last_km: float | None = None
+
+
+def _learn_speed(avg_speed: float, km: float, hours: float | None) -> float:
+    """The average speed after a trip: a fifth of the way to its own, when it tells one."""
+    if hours is None or hours < 0.1 or km < 2 or km / hours >= MAX_TRIP_SPEED:
+        return avg_speed
+    return _clamp(0.8 * avg_speed + 0.2 * km / hours, SPEED_BOUNDS)
 
 
 @dataclass(frozen=True)
@@ -133,7 +145,7 @@ class CalibrationResult:
 
 def account_trip(st: RangeModelState, trip: TripInput, capacity_kwh: float) -> RangeModelState:
     """Charge one trip to the model and to the current cycle."""
-    st = replace(st, trip_start_ts=None, trip_start_temp=None)
+    st = replace(st, trip_start_ts=None, trip_start_temp=None, last_speed_before=None, last_hours=None, last_km=None)
     if st.odo_accounted is None:
         return replace(st, odo_accounted=trip.odometer_km)
     km = trip.odometer_km - st.odo_accounted
@@ -169,10 +181,8 @@ def account_trip(st: RangeModelState, trip: TripInput, capacity_kwh: float) -> R
     if model_energy is not None:
         model_energy = max(model_energy - (st.a * x1 + st.b * x2), -capacity_kwh)
 
-    avg_speed = st.avg_speed
-    if valid and hours >= 0.1 and km >= 2:
-        avg_speed = _clamp(0.8 * avg_speed + 0.2 * km / hours, SPEED_BOUNDS)
-
+    # Its time, when it can tell a speed: distance reported later changes the speed it learns.
+    timed = hours_raw if trip.start_ts is not None and 0 < hours_raw < MAX_TRIP_HOURS else None
     return replace(
         st,
         odo_accounted=trip.odometer_km,
@@ -180,7 +190,10 @@ def account_trip(st: RangeModelState, trip: TripInput, capacity_kwh: float) -> R
         cycle_x_drive=st.cycle_x_drive + x1,
         cycle_x_hvac=st.cycle_x_hvac + x2,
         cycle_km=st.cycle_km + km,
-        avg_speed=avg_speed,
+        avg_speed=_learn_speed(st.avg_speed, km, timed),
+        last_speed_before=st.avg_speed,
+        last_hours=timed,
+        last_km=km,
     )
 
 
@@ -193,13 +206,18 @@ def extend_trip(st: RangeModelState, odometer_km: float, temp_c: float, capacity
         return st
     km = odometer_km - st.odo_accounted
     x1 = drive_kwh(km, temp_c)
-    return replace(
+    st = replace(
         st,
         odo_accounted=odometer_km,
         model_energy=None if st.model_energy is None else max(st.model_energy - st.a * x1, -capacity_kwh),
         cycle_x_drive=st.cycle_x_drive + x1,
         cycle_km=st.cycle_km + km,
     )
+    if st.last_km is None or st.last_speed_before is None:
+        return st
+    # The speed it learns is that of the whole trip, as if all of it had been there at the close.
+    total = st.last_km + km
+    return replace(st, last_km=total, avg_speed=_learn_speed(st.last_speed_before, total, st.last_hours))
 
 
 def add_charge(st: RangeModelState, kwh: float, capacity_kwh: float) -> RangeModelState:

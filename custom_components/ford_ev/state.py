@@ -58,6 +58,13 @@ class ChargingSession:
     # The charging type the car last reported in this session (True for DC); it clears it when
     # unplugged. None until one is known.
     dc: bool | None = None
+    # Solar surplus over the session's counter steps, per power level as [seconds, kWh], and their
+    # time: an estimate of energy the counter missed takes solar at the session's power, as a step
+    # does. solar_at_start: the solar energy counted when the session began; None for a session
+    # opened before 0.6.20, which keeps the old estimate (solar_unused).
+    solar_profile: dict[str, list[float]] = field(default_factory=dict)
+    solar_seconds: float = 0.0
+    solar_at_start: float | None = None
 
 
 @dataclass
@@ -135,6 +142,9 @@ class EngineState:
     capacity_estimates: list[float] = field(default_factory=list)
     # Last value read from each price entity, by entity ID, for when it is unavailable.
     last_prices: dict[str, float] = field(default_factory=dict)
+    # When each charging price ("home", "solar", "public") changed, as [ts, value], oldest first: a
+    # counter step is priced at those in effect while it charged.
+    price_history: dict[str, list[list[float]]] = field(default_factory=dict)
     # Charger and battery energy of the sessions long enough to compare the two.
     eff_charger_kwh: float = 0.0
     eff_battery_kwh: float = 0.0
@@ -215,6 +225,8 @@ class EngineState:
             lifetime.start_known = False
         session = data.get("session")
         st.session = _build(ChargingSession, session) if session else None
+        if st.session is not None:
+            st.session.solar_profile = _solar_profile(st.session.solar_profile, 0.0) or {}
         st.alerts_armed = dict(data.get("alerts_armed") or {})
         st.temp_bins = {str(k): dict(v) for k, v in (data.get("temp_bins") or {}).items()}
         no_temp = data.get("trips_no_temp")
@@ -229,6 +241,7 @@ class EngineState:
         if "capacity_estimates" not in data and st.capacity_estimate is not None:
             st.capacity_estimates = [float(st.capacity_estimate)]
         st.last_prices = {str(k): float(v) for k, v in (data.get("last_prices") or {}).items()}
+        st.price_history = _price_history(data.get("price_history"))
         summary = data.get("summary_totals")
         st.summary_totals = dict(summary) if summary else None
         st.trip_start_pos = list(data["trip_start_pos"]) if data.get("trip_start_pos") else None
@@ -249,6 +262,17 @@ def _solar_profile(raw: Any, solar_kwh: float) -> dict[str, list[float]] | None:
         for level, value in raw.items()
         if isinstance(value, list | tuple) and len(value) == 2
     }
+
+
+def _price_history(raw: Any) -> dict[str, list[list[float]]]:
+    if not isinstance(raw, dict):
+        return {}
+    history: dict[str, list[list[float]]] = {}
+    for kind, points in raw.items():
+        if kind in ("home", "solar", "public") and isinstance(points, list):
+            valid = [[float(p[0]), float(p[1])] for p in points if isinstance(p, list | tuple) and len(p) == 2]
+            history[kind] = sorted(valid)
+    return history
 
 
 def _unpriced(raw: Any) -> list[dict[str, Any]]:

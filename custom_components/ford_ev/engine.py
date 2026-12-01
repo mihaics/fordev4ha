@@ -47,7 +47,7 @@ from .const import (
 )
 from .discovery import FcqVehicle
 from .periods import PERIODS, period_start, roll_periods, seed_long_periods, set_distance_start
-from .pricing import PricingMixin
+from .pricing import SOLAR_WINDOW_MAX_S, PricingMixin
 from .range_model import (
     FALLBACK_TEMP_C,
     MIN_TRIP_KM,
@@ -113,6 +113,14 @@ _OWED_ENERGY = ("grid_kwh", "solar_kwh", "public_kwh")
 
 def _tracking(key: str) -> bool:
     return key.startswith(("kept_", "open_", "to_"))
+
+
+def _merge_profile(into: dict[str, list[float]], add: dict[str, list[float]]) -> None:
+    """Add a solar surplus profile ({level: [seconds, kWh]}) to another."""
+    for level, (seconds, kwh) in add.items():
+        entry = into.setdefault(level, [0.0, 0.0])
+        entry[0] += seconds
+        entry[1] += kwh
 
 
 def _holder_key(key: str, holder: str) -> str:
@@ -438,6 +446,8 @@ class FordEvEngine(PricingMixin):
         if prices is None:
             return False
         price = seed_price(st.cost, st.charger_energy, [p for p in prices.values() if p is not None], prices.get("home"))
+        # That is per kWh at the charger; the battery's kWh, which energy used counts, cost more.
+        price /= self._efficiency()
         energy = max(st.soc.last_soc - st.soc.regen_credit, 0.0) / 100 * self.capacity_kwh
         st.battery_value = energy * price
         st.driving_cost = st.soc.energy_used * price
@@ -1136,6 +1146,16 @@ class FordEvEngine(PricingMixin):
             if bound is not None:
                 since = max(since or 0.0, bound)
         solar_kwh, solar_profile, solar_seconds = self._solar_window(since, now_ts)
+        if st.session is not None:
+            # The session's own time, all of it: an estimate at its end takes solar over the session.
+            _, step_profile, step_seconds = self._solar_window(since, now_ts, capped=False)
+        else:
+            step_profile, step_seconds = solar_profile, solar_seconds
+        # The step is priced at the prices in effect while it charged; without a session, over at
+        # most as long as its solar.
+        window: tuple[float, float] | None = None
+        if since is not None:
+            window = (since if st.session is not None else max(since, now_ts - SOLAR_WINDOW_MAX_S), now_ts)
         increment = charger_increment(st.charger_last_reading, reading)
         # The car is taken to charge at a steady power over the step: what the counter reports,
         # losses included, over the time since its last change.
@@ -1184,6 +1204,10 @@ class FordEvEngine(PricingMixin):
                 "soc": st.soc.last_soc,
                 "model_soc": model_soc(st.model, self.capacity_kwh),
                 "dc_kwh": increment if dc else 0.0,
+                "window": window,
+                "solar": st.charger_energy_solar,
+                "solar_profile": step_profile,
+                "solar_s": step_seconds,
             }
         changed = reading != st.charger_last_reading
         if changed and st.charger_last_reading is not None:
@@ -1203,12 +1227,17 @@ class FordEvEngine(PricingMixin):
         self._owed_now = [] if session is None else None
         if increment > 0:
             usable = solar_at_power(solar_profile, solar_seconds, step_billed)
-            self._add_charger_energy(increment, dc, usable)
+            self._add_charger_energy(increment, dc, usable, window)
         if session is None and changed and self._free_step is not None and self._free_step["ts"] == now_ts:
             self._free_step["owed"] = self._owed_now
         self._owed_now = None
-        if session is not None and changed and (session.home if session.home_known else self.is_home()):
-            session.solar_unused += max(solar_kwh - (st.charger_energy_solar - solar_before), 0.0)
+        if session is not None and changed:
+            if session.solar_at_start is None and (session.home if session.home_known else self.is_home()):
+                # Opened before 0.6.20: its estimate takes the surplus the steps left, as it did then.
+                session.solar_unused += max(solar_kwh - (st.charger_energy_solar - solar_before), 0.0)
+            _merge_profile(session.solar_profile, step_profile)
+            session.solar_seconds += step_seconds
+        self._prune_prices(now_ts)
         self.save()
 
     # Solar surplus is added up between two changes of the charger counter, from the changes of
@@ -1228,7 +1257,11 @@ class FordEvEngine(PricingMixin):
             session.home_known = True
         return session.home if session.home_known else self.is_home()
 
-    def _add_charger_energy(self, kwh: float, dc: bool = False, solar_kwh: float = 0.0) -> None:
+    def _add_charger_energy(
+        self, kwh: float, dc: bool = False, solar_kwh: float = 0.0, window: tuple[float, float] | None = None
+    ) -> None:
+        """Count and price energy the charger reported, charged over window (since, until) at a steady
+        power: at the prices in effect then. Without a window, at the prices now."""
         self._roll()
         self._ensure_cost_seed()
         self._ensure_solar_savings()
@@ -1238,8 +1271,9 @@ class FordEvEngine(PricingMixin):
             st.session.dc_kwh += kwh
         # The model battery, like the capacity, is the battery's side: what reached it.
         st.model = add_charge(st.model, kwh * self._efficiency(), self.capacity_kwh)
+        since, until = window if window is not None else (None, None)
         if self._charging_at_home():
-            price, solar_price = self.price(), self.known_solar_price()
+            price, solar_price = self._window_price("home", since, until), self._window_price("solar", since, until)
             priced = price_charge(kwh, self.loss_pct(dc), price or 0.0, solar_kwh, solar_price or 0.0)
             solar, grid = priced.solar_kwh, priced.billed_kwh - priced.solar_kwh
             st.charger_energy_home += kwh
@@ -1272,7 +1306,7 @@ class FordEvEngine(PricingMixin):
                 self._owe("home", owed)
             st.cost_home += cost
         else:
-            public = self.public_price()
+            public = self._window_price("public", since, until)
             priced = price_charge(kwh, self.loss_pct(dc), public or 0.0)
             cost = priced.cost
             if public is None and self.public_price_waiting():
@@ -1550,6 +1584,8 @@ class FordEvEngine(PricingMixin):
             # The open session's energy and cost are measured from these counters.
             st.session.charger_at_start += kwh
             st.session.cost_at_start += amount
+            if st.session.solar_at_start is not None:
+                st.session.solar_at_start += added["charger_energy_solar"]
         self._shift_periods(dt_util.as_local(when).date(), added)
         summary = st.summary_totals
         if summary is not None and when.timestamp() < summary.get("ts", 0.0):
@@ -1616,7 +1652,8 @@ class FordEvEngine(PricingMixin):
             now_ts = dt_util.utcnow().timestamp()
             # The solar surplus up to the end, for an estimate: later production is not this charge's.
             since = max(st.charger_last_ts or 0.0, st.session.start_ts)
-            st.pending_session_end = {"ts": now_ts, "to": new, "solar": self._solar_available(since, now_ts, capped=False)}
+            solar, profile, seconds = self._solar_window(since, now_ts, capped=False)
+            st.pending_session_end = {"ts": now_ts, "to": new, "solar": solar, "solar_profile": profile, "solar_s": seconds}
             self._session_end_timer = async_call_later(self.hass, SESSION_END_DELAY_S, self._on_session_end_timer)
             self.save()
 
@@ -1632,6 +1669,7 @@ class FordEvEngine(PricingMixin):
             model_soc_at_start=model_soc(st.model, self.capacity_kwh),
             home=self.is_home(),
             home_known=False,
+            solar_at_start=st.charger_energy_solar,
         )
         session.dc = self._charging_type(self.fcq_state("elvehcharging"))
         self._power_since, self._power_kwh = now_ts, 0.0
@@ -1650,13 +1688,17 @@ class FordEvEngine(PricingMixin):
             before = step["before"]
             if before is not None and step["after"] > before > 0:
                 session.counter_missed_kwh = before
+            # Its solar too, for an estimate at the session's end.
+            session.solar_at_start = step.get("solar", session.solar_at_start)
+            _merge_profile(session.solar_profile, step.get("solar_profile") or {})
+            session.solar_seconds += step.get("solar_s", 0.0)
         st.session = session
         if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S:
             for kind, amounts in step.get("owed") or []:
                 self._move_owed(kind, amounts, session.start_ts)
         if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S and step["late"] > 0:
             # That first step was taken for the last session reported late: it is this session's.
-            self._add_charger_energy(step["late"], step["dc"])
+            self._add_charger_energy(step["late"], step["dc"], window=step.get("window"))
         pre, self.state.pre_session = self.state.pre_session, None
         if pre is not None and pre["added"] < session.added_at_start:
             # The state of charge rose while plugged in before the plug status said charging: the
@@ -1681,7 +1723,10 @@ class FordEvEngine(PricingMixin):
         self._session_end_timer = None
         pending = self.state.pending_session_end
         if pending is not None:
-            self._finalise_session(pending["to"], pending["ts"], pending.get("solar"))
+            self._finalise_session(
+                pending["to"], pending["ts"], pending.get("solar"),
+                solar_end=(pending.get("solar_profile"), pending.get("solar_s", 0.0)),
+            )
 
     def _recover_session(self) -> None:
         st = self.state
@@ -1693,7 +1738,10 @@ class FordEvEngine(PricingMixin):
                 st.pending_session_end = None
             else:
                 pending = st.pending_session_end
-                self._finalise_session(pending["to"], pending["ts"], pending.get("solar"))
+                self._finalise_session(
+                    pending["to"], pending["ts"], pending.get("solar"),
+                    solar_end=(pending.get("solar_profile"), pending.get("solar_s", 0.0)),
+                )
         elif st.session is not None and st.pending_session_end is None and evcc != "C":
             # It ended while Home Assistant was stopped: when is not known.
             self._finalise_session(evcc, dt_util.utcnow().timestamp(), end_seen=False)
@@ -1701,7 +1749,12 @@ class FordEvEngine(PricingMixin):
             # Started while the car was charging: no change to "charging" will come.
             self._start_session()
 
-    def _apply_session_fallback(self, solar_at_end: float | None = None) -> None:
+    def _apply_session_fallback(
+        self,
+        solar_at_end: float | None = None,
+        end_ts: float | None = None,
+        solar_end: tuple[dict[str, list[float]] | None, float] | None = None,
+    ) -> None:
         """Count energy of the open session that the charger counter did not report.
 
         The counter restarts when a charging run restarts within a session, and the end of the
@@ -1715,6 +1768,11 @@ class FordEvEngine(PricingMixin):
         then exactly that value is missing, so at most that much is added, and only when it is
         more than the rounding. Otherwise a session whose counter ran through is never changed,
         because the state of charge itself drifts and is corrected in jumps.
+
+        The estimate is taken as charged at the session's steady power over the session: solar at
+        most that power at any moment, and the prices in effect over the session. solar_at_end and
+        solar_end are the surplus since the counter last changed, up to end_ts, as kWh and as
+        (profile, seconds); without them, up to now.
         """
         st = self.state
         session = st.session
@@ -1732,23 +1790,48 @@ class FordEvEngine(PricingMixin):
                 return
             missing = min(missing, session.counter_missed_kwh - session.fallback_kwh)
         if missing > tolerance:
-            # The solar surplus the counted energy left, and the surplus since the counter last changed.
             now_ts = dt_util.utcnow().timestamp()
+            dc = self._session_dc(self.fcq_state("elvehcharging"))
+            window = (session.start_ts, end_ts if end_ts is not None else now_ts)
+            # The surplus since the counter last changed.
+            tail_profile: dict[str, list[float]] | None
             if solar_at_end is None:
-                tail = self._solar_available(max(st.charger_last_ts or 0.0, session.start_ts), now_ts, capped=False)
+                since = max(st.charger_last_ts or 0.0, session.start_ts)
+                tail, tail_profile, tail_s = self._solar_window(since, now_ts, capped=False)
             else:
                 tail = solar_at_end
+                tail_profile, tail_s = solar_end if solar_end is not None else (None, 0.0)
             solar_before = st.charger_energy_solar
-            self._add_charger_energy(missing, self._session_dc(self.fcq_state("elvehcharging")), session.solar_unused + tail)
-            used = st.charger_energy_solar - solar_before
-            from_unused = min(used, session.solar_unused)
-            session.solar_unused -= from_unused
-            self._solar_take(used - from_unused)
+            if session.solar_at_start is None or tail_profile is None:
+                # A session opened, or ended, before 0.6.20: the surplus the counted energy left.
+                self._add_charger_energy(missing, dc, session.solar_unused + tail, window)
+                used = st.charger_energy_solar - solar_before
+                from_unused = min(used, session.solar_unused)
+                session.solar_unused -= from_unused
+                self._solar_take(used - from_unused)
+            else:
+                # The whole session at its steady power: what it could take from the surplus, less
+                # what its counted energy already took.
+                profile: dict[str, list[float]] = {}
+                _merge_profile(profile, session.solar_profile)
+                _merge_profile(profile, tail_profile)
+                counted_billed = (counted + missing) * (1 + self.loss_pct(dc) / 100)
+                usable = solar_at_power(profile, session.solar_seconds + tail_s, counted_billed)
+                available = max(usable - (st.charger_energy_solar - session.solar_at_start), 0.0)
+                self._add_charger_energy(missing, dc, available, window)
+                used = st.charger_energy_solar - solar_before
+                # The next counter step cannot use it again; a later estimate still sees the session's surplus.
+                _merge_profile(session.solar_profile, self._solar_take(min(used, tail)))
             session.fallback_kwh += missing
             session.fallback_open += missing
 
     def _finalise_session(
-        self, to: str, end_ts: float, solar_at_end: float | None = None, end_seen: bool = True
+        self,
+        to: str,
+        end_ts: float,
+        solar_at_end: float | None = None,
+        end_seen: bool = True,
+        solar_end: tuple[dict[str, list[float]] | None, float] | None = None,
     ) -> None:
         """Close the session. Without end_seen, end_ts is when its end was noticed, not when it
         ended: its duration and average power are not known."""
@@ -1760,8 +1843,8 @@ class FordEvEngine(PricingMixin):
         end_soc = self.current_soc()
         if solar_at_end is not None and (st.charger_last_ts or 0.0) > end_ts:
             # The counter changed after the end: the surplus up to then was offered to that step.
-            solar_at_end = 0.0
-        self._apply_session_fallback(solar_at_end)
+            solar_at_end, solar_end = 0.0, ({}, 0.0)
+        self._apply_session_fallback(solar_at_end, end_ts, solar_end)
         st.late_estimate = session.fallback_open
         estimated_kwh = session.fallback_kwh
         kwh = max(st.charger_energy - session.charger_at_start, 0.0)
@@ -1822,6 +1905,7 @@ class FordEvEngine(PricingMixin):
         self._power_since, self._power_kwh = None, 0.0
         st.last_session = data
         st.session = None
+        self._prune_prices(dt_util.utcnow().timestamp())
         self.emit("charging", event_type, data)
         if (
             event_type == "charging_complete"

@@ -93,7 +93,7 @@ Open **Settings > Devices & services > Ford EV > Configure**. The integration re
 | Unlocked / open alert delay | 10 min | How long the car must stay unlocked, or a door or window open, before you are notified. |
 | Plug-in reminder time | 21:00 | When to check whether the car needs plugging in. |
 | Night window start / end | 00:00 / 06:00 | When ignition or leaving home counts as night activity. The window may span midnight, for example 22:00 to 06:00. |
-| Weekly summary day / time | Sunday 20:00 | When the weekly summary is sent. It covers the time since the previous summary. |
+| Weekly summary day / time | Sunday 20:00 | When the weekly summary is sent. It covers the time since the previous summary and starts with its dates and number of days: more than seven when one was missed. |
 | Alert when unavailable for | 2 h | FordConnect Query unavailable this long counts as "car data stopped". |
 | Alert when the car has not reported for | 48 h | No update from the car this long counts as "car data stopped". |
 | Usable battery capacity, temperature sensor, weather entity | from setup | As in [Setup](#setup). |
@@ -110,11 +110,11 @@ Settings you may change day to day are entities on the device, so they also appe
 
 ### How charging cost is estimated
 
-Each kWh the car reports is priced with the prices in effect when it is counted. When a tariff is revised, the new price applies from then on; charging already counted keeps the price it had. Energy charged while a configured price has no value yet is priced as soon as it has one.
+Each kWh the car reports is priced with the prices in effect while it was charged. The car is taken to charge at a steady power between two readings, so a step that spans a tariff change (a night tariff starting at 22:00, a spot price changing every hour) is priced at each tariff for its share of the step's time. When a tariff is revised, the new price applies from then on; charging already counted keeps the price it had. Energy charged while a configured price has no value yet is priced as soon as it has one.
 
 1. **Losses.** The billed energy is the reported energy plus the AC or DC losses, chosen by the charging type the car reports.
 2. **Location.** A charging session is billed in one place, where the car was when the session's first energy was counted: at home (the car's tracker is in the `home` zone) the electricity price applies; anywhere else, the public charging price.
-3. **Solar, at home only.** With a solar power sensor, the solar power above the house base load since the previous reading (for the first reading of a charge, since the car's update before it, when it was not charging yet), followed as the sensor changes, covers the billed energy first and is priced at the solar kWh price; the rest is priced at the electricity price. The car is taken to charge at a steady power between two readings, so at any moment it uses at most that power of the surplus: a cloud within the step leaves part of the energy to the grid even when the surplus over the whole step would cover it.
+3. **Solar, at home only.** With a solar power sensor, the solar power above the house base load since the previous reading (for the first reading of a charge, since the car's update before it, when it was not charging yet), followed as the sensor changes, covers the billed energy first and is priced at the solar kWh price; the rest is priced at the electricity price. The car is taken to charge at a steady power between two readings, so at any moment it uses at most that power of the surplus: a cloud within the step leaves part of the energy to the grid even when the surplus over the whole step would cover it. Energy the counter missed, taken from the rise of the state of charge, is treated the same way over the whole session: solar at most the session's power at any moment, and the prices in effect during the session.
 
 The result is an estimate: the car reports energy in 0.5 kWh steps, and a forecast sensor is not a meter. Use **Add a past charge** to correct it with an invoice amount.
 
