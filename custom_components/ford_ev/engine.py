@@ -102,14 +102,25 @@ SAME_UPDATE_S = 5.0
 _INVALID = (STATE_UNKNOWN, STATE_UNAVAILABLE, "Unsupported")
 # What the car's charging status says while it charges.
 _CHARGING = ("IN_PROGRESS", "CHARGING")
-# Energy owed while its price has no value. Each has two tracking amounts in the same entry, of the
-# same billed kWh: kept_<key> is still in the battery, open_<key> was used by the open trip; the rest
-# was used before. Entries stored before 0.6.18 have none until they owe more.
+# Energy owed while its price has no value. In the same entry, in the same billed kWh, tracking amounts
+# say who holds the cost of that energy until the price arrives: kept_<key> the battery, open_<key>
+# the open trip, to_<key>@<holder> parking ("parked"), the drive closed without distance ("prov"), the
+# regeneration credit ("regen") or a logged trip ("trip|<end_ts>|<band>"). The rest has no known
+# holder and goes to the cost of driving only. They are signed: regeneration can take more from a
+# trip than it used. Entries stored before 0.6.18 have none until they owe more.
 _OWED_ENERGY = ("grid_kwh", "solar_kwh", "public_kwh")
 
 
 def _tracking(key: str) -> bool:
-    return key.startswith(("kept_", "open_"))
+    return key.startswith(("kept_", "open_", "to_"))
+
+
+def _holder_key(key: str, holder: str) -> str:
+    if holder == "kept":
+        return f"kept_{key}"
+    if holder == "open":
+        return f"open_{key}"
+    return f"to_{key}@{holder}"
 
 
 def signal_update(entry_id: str) -> str:
@@ -198,6 +209,15 @@ class FordEvEngine(PricingMixin):
         self._solar_resume(dt_util.utcnow().timestamp())
         self._init_baselines()
         self._record_prices()
+        # Before the first valuation, which prices the trips logged so far.
+        # Trips the log does not have yet (an older version kept only the short list).
+        self.trip_log.seed(self.state.trips)
+        if self.state.trips_no_temp is None:
+            # State from before 0.6.4: the trips without a temperature are in the log only.
+            self.state.trips_no_temp = {"km": 0.0, "kwh": 0.0, "cost": 0.0}
+            for record in self.trip_log.records:
+                if record.get("temp") is None and record.get("kwh") is not None:
+                    add_to(self.state.trips_no_temp, km=record["km"], kwh=record["kwh"], cost=record.get("cost") or 0.0)
         self._price_unpriced()
         self._ensure_cost_seed()
         self._ensure_solar_savings()
@@ -213,14 +233,6 @@ class FordEvEngine(PricingMixin):
         self._open_downtime_record()
         self._catch_up()
         self._recover_session()
-        # Trips the log does not have yet (an older version kept only the short list).
-        self.trip_log.seed(self.state.trips)
-        if self.state.trips_no_temp is None:
-            # State from before 0.6.4: the trips without a temperature are in the log only.
-            self.state.trips_no_temp = {"km": 0.0, "kwh": 0.0, "cost": 0.0}
-            for record in self.trip_log.records:
-                if record.get("temp") is None and record.get("kwh") is not None:
-                    add_to(self.state.trips_no_temp, km=record["km"], kwh=record["kwh"], cost=record.get("cost") or 0.0)
         self._recover_trip()
 
         self._unsubs.append(
@@ -433,6 +445,7 @@ class FordEvEngine(PricingMixin):
         if st.trip_cost_start is not None and st.trip_energy_start is not None:
             # A trip is open: its cost is measured from here, so energy used before it stays out.
             st.trip_cost_start = st.trip_energy_start * price
+        self._seed_trip_costs(price)
         for snap in st.periods.snapshots.values():
             snap.values["driving_cost"] = snap.values.get("energy_used", st.soc.energy_used) * price
             snap.values["parked_cost"] = snap.values.get("parked_energy", st.parked_energy) * price
@@ -445,6 +458,33 @@ class FordEvEngine(PricingMixin):
             if "parked_energy" in previous:
                 previous["parked_cost"] = previous["parked_energy"] * price
         return True
+
+    def _seed_trip_costs(self, price: float) -> None:
+        """Trips closed while the battery had no value were logged at no cost: price them as the
+        energy used is priced, at the same rate. Rows from before tracking (no cost) stay so."""
+        st = self.state
+        for band in st.temp_bins.values():
+            band["cost"] = band.get("kwh", 0.0) * price
+        if st.trips_no_temp is not None:
+            st.trips_no_temp["cost"] = st.trips_no_temp.get("kwh", 0.0) * price
+        st.regen_cost = st.regen_kwh * price
+        st.trip_extra_cost = st.trip_extra_kwh * price
+        p = st.provisional_trip
+        if p is not None:
+            if p.get("kwh") is not None:
+                p["cost"] = p["kwh"] * price
+            p["late_cost"] = p.get("late_kwh", 0.0) * price
+        last = st.last_trip
+        if last is not None and last.get("cost") is not None and last.get("kwh") is not None:
+            last["cost"] = last["kwh"] * price
+            self._finish_trip_record(last)
+        changed = False
+        for record in self.trip_log.records:
+            if record.get("cost") == 0 and record.get("kwh") is not None:
+                record["cost"] = round(record["kwh"] * price, 4)
+                changed = True
+        if changed:
+            self.trip_log.changed()
 
     def _ensure_solar_savings(self) -> bool:
         """Value the solar energy charged before savings were added up, once. True when it did.
@@ -704,40 +744,81 @@ class FordEvEngine(PricingMixin):
     def _on_energy_used(self, used: float, before: SocAccountingState) -> None:
         """Price energy taken out of the battery, and decide whether it was driving or parked."""
         st = self.state
-        cost = 0.0
+        cost, share = 0.0, 0.0
         if st.battery_value is not None:
             # Regenerated energy was never paid for and is not counted as used: leave it out.
             energy_before = max((before.last_soc or 0.0) - before.regen_credit, 0.0) / 100 * self.capacity_kwh
             cost, st.battery_value = consume_value(st.battery_value, energy_before, used)
             st.driving_cost += cost
-            self._use_owed(used_share(energy_before, used))
-        self._book_used(used, cost)
+            share = used_share(energy_before, used)
+        holder = self._book_used(used, cost)
+        # Of energy whose price is owed, the same share left the battery, to where the drop was booked.
+        self._move_pending("kept", holder, share)
 
-    def _use_owed(self, share: float) -> None:
-        """A drop took this share of every kWh in the battery, also of energy whose price is owed."""
-        st = self.state
-        on_trip = st.trip_cost_start is not None
-        for entry in st.unpriced:
-            for key in _OWED_ENERGY:
-                kept = entry.get(f"kept_{key}")
-                if not kept or kept <= 0:
-                    continue
-                used = kept * share
-                entry[f"kept_{key}"] = kept - used
-                if on_trip:
-                    entry[f"open_{key}"] = entry.get(f"open_{key}", 0.0) + used
-
-    def _end_owed_trip(self) -> None:
-        """A trip starts or closes: what the last one used of owed energy is now simply used before."""
+    def _move_pending(self, src: str, dst: str, ratio: float) -> None:
+        """Hand ratio of what src holds of owed energy to dst ("" for no known holder), as its cost moves."""
+        if not ratio:
+            return
         for entry in self.state.unpriced:
             for key in _OWED_ENERGY:
-                entry.pop(f"open_{key}", None)
+                name = _holder_key(key, src)
+                amount = entry.get(name)
+                if not amount:
+                    continue
+                moved = amount * ratio
+                entry[name] = amount - moved
+                if dst:
+                    target = _holder_key(key, dst)
+                    entry[target] = entry.get(target, 0.0) + moved
 
-    def _book_used(self, used: float, cost: float, counted: bool = True) -> None:
+    def _create_pending(self, plus: str, minus: str, ratio: float) -> None:
+        """A value taken at the battery's price moves from minus to plus: of owed energy, that price
+        holds ratio of what the battery keeps, and the battery keeps it."""
+        if not ratio:
+            return
+        for entry in self.state.unpriced:
+            for key in _OWED_ENERGY:
+                kept = entry.get(f"kept_{key}")
+                if not kept:
+                    continue
+                amount = kept * ratio
+                for holder, sign in ((plus, 1.0), (minus, -1.0)):
+                    if holder:
+                        name = _holder_key(key, holder)
+                        entry[name] = entry.get(name, 0.0) + sign * amount
+
+    def _battery_energy(self) -> float:
+        """kWh the battery's value is spread over (regeneration credit left out), as battery_price."""
+        soc = self.state.soc
+        if soc.last_soc is None:
+            return 0.0
+        return (soc.last_soc - soc.regen_credit) / 100 * self.capacity_kwh
+
+    def _regen_pending(self, holder: str, kwh: float, trip_kwh: float | None, trip_cost: float | None) -> None:
+        """Regeneration takes value off a trip (see _regen_value): of owed energy, the same part."""
+        if self.state.battery_value is None or not holder:
+            return
+        if trip_kwh and trip_kwh > 0 and trip_cost is not None:
+            self._move_pending(holder, "regen", kwh / trip_kwh)
+            return
+        energy = self._battery_energy()
+        if energy > 0:
+            self._create_pending("regen", holder, kwh / energy)
+
+    @staticmethod
+    def _trip_holder(record: dict[str, Any]) -> str:
+        """Holder name of a logged trip: its end and the band it was added to ("-": no temperature)."""
+        band = record.get("bin")
+        if band is None:
+            band = "-" if record.get("kwh") is not None else ""
+        return f"trip|{float(record.get('end_ts') or 0.0)!r}|{band}"
+
+    def _book_used(self, used: float, cost: float, counted: bool = True) -> str:
         """Book energy used to the trip, to the last trip when reported late, or to parking.
 
         counted: the energy is in the energy used counter (a drop beyond the regeneration credit).
         Otherwise it is regeneration already taken off an earlier trip, used again by this drop.
+        Returns who holds its cost: "open", "prov", a logged trip's holder name, "parked", or "".
         """
         st = self.state
         if st.model.trip_start_ts is not None or st.pending_trip_end_ts is not None:
@@ -745,12 +826,12 @@ class FordEvEngine(PricingMixin):
             if not counted:
                 st.trip_extra_kwh += used
                 st.trip_extra_cost += cost
-            return
+            return "open"
         ignition = self._last_valid.get("ignitionstatus")
         downtime = st.provisional_trip is not None and st.provisional_trip.get("downtime")
         # The car reports after a restart before its ignition is known: the restart's record takes it.
         if ignition != "OFF" and not (ignition is None and downtime):
-            return
+            return ""
         target = self._late_target()
         if target is not None and target[0] == "provisional":
             # Reported late for the drive closed without distance: parked unless its odometer catches up.
@@ -761,13 +842,16 @@ class FordEvEngine(PricingMixin):
             provisional["late_kwh"] += used
             provisional["late_cost"] += cost
             provisional["booked"] = True
-            return
+            return "prov"
         if target is not None:
+            if target[1].get("kwh") is None:
+                return ""
             self._amend_trip_energy(target[1], used, cost)
-            return
+            return self._trip_holder(target[1])
         st.parked_energy += used
         st.parked_cost += cost
         self._take_parked(used)
+        return "parked"
 
     def _late_target(self) -> tuple[str, dict[str, Any]] | None:
         """The trip a reading after its close still belongs to: within TRIP_LATE_ENERGY_S of its end."""
@@ -846,6 +930,7 @@ class FordEvEngine(PricingMixin):
             return
         last = target[1]
         kwh = points / 100 * self.capacity_kwh
+        self._regen_pending(self._trip_holder(last), kwh, last["kwh"], last.get("cost"))
         cost = self._regen_value(kwh, last["kwh"], last.get("cost"))
         self._amend_trip_energy(last, -kwh, -cost)
         st.regen_kwh += kwh
@@ -865,12 +950,15 @@ class FordEvEngine(PricingMixin):
         if points <= 0 or st.regen_kwh <= 0:
             return
         kwh = min(points / 100 * self.capacity_kwh, st.regen_kwh)
-        cost = st.regen_cost * kwh / st.regen_kwh
+        ratio = kwh / st.regen_kwh
+        cost = st.regen_cost * ratio
         st.regen_kwh -= kwh
         st.regen_cost -= cost
         if st.regen_kwh < 1e-9:
             st.regen_kwh = st.regen_cost = 0.0
-        self._book_used(kwh, cost, counted=False)
+            ratio = 1.0
+        # Owed energy in the credit goes along, to whoever this drop is booked to.
+        self._move_pending("regen", self._book_used(kwh, cost, counted=False), ratio)
 
     def _reconcile_provisional(self, odometer: float) -> None:
         """Make the drive closed without distance a trip, now that the odometer has caught up."""
@@ -885,14 +973,17 @@ class FordEvEngine(PricingMixin):
             if odometer - p["odo"] >= ODO_AMEND_MIN_KM:
                 # Nothing used while Home Assistant was stopped: the last trip's distance, reported late.
                 st.provisional_trip = None
+                self._move_pending("prov", "parked", 1.0)
                 self._amend_trip_distance(odometer)
             return
         if odometer - p["odo"] < MIN_TRIP_KM:
             return
         st.provisional_trip = None
+        priced_late = p.get("priced_late") or {}
         if downtime and p.get("charged"):
             # Driven and charged while stopped: the drive's energy is not known; what was booked stays parked.
             kwh = cost = None
+            self._move_pending("prov", "parked", 1.0)
         else:
             # Its energy was booked as parked (and idle, for what was known at the close).
             if p.get("kwh"):
@@ -908,9 +999,15 @@ class FordEvEngine(PricingMixin):
             if booked_kwh:
                 booked_day = dt_util.as_local(dt_util.utc_from_timestamp(p["end_ts"])).date()
                 self._shift_periods(booked_day, {"parked_energy": -booked_kwh, "parked_cost": -booked_cost})
+            # Costs of its energy priced late, booked as parked on the day the price came: taken back there.
+            for day, late in priced_late.items():
+                st.parked_cost -= late
+                self._shift_periods(date.fromisoformat(day), {"parked_cost": -late})
+                cost = (cost or 0.0) + late
         # The drive's regeneration still in the credit is its own, as at the close of a trip.
         own = min(p.get("regen", 0.0), st.soc.regen_credit) / 100 * self.capacity_kwh
         if own > 0 and kwh is not None:
+            self._regen_pending("prov", own, kwh, cost)
             value = self._regen_value(own, kwh, cost)
             kwh -= own
             cost = cost - value if cost is not None else None
@@ -934,6 +1031,7 @@ class FordEvEngine(PricingMixin):
         )
         self._log_trip(before, p["odo"], odometer, p["end_ts"], p["end_temp"], kwh, cost,
                        p["start_pos"], p["start_soc"], p["via"], end_soc, end_pos)
+        self._move_pending("prov", self._trip_holder(st.last_trip or {}) if kwh is not None else "parked", 1.0)
         self.notify_listeners()
 
     def _amend_trip_distance(self, odometer: float) -> None:
@@ -1193,13 +1291,12 @@ class FordEvEngine(PricingMixin):
         kind: str,
         amounts: dict[str, float],
         session_ts: float | None = None,
-        kept: dict[str, float] | None = None,
-        opened: dict[str, float] | None = None,
+        tracking: dict[str, float] | None = None,
     ) -> None:
         """Add to what is owed for energy of the open session (or of none) while a price has no value.
 
-        New energy is all in the battery, unless kept / opened say how much of it still is and how
-        much the open trip used (energy handed over from another entry).
+        New energy is all in the battery, unless tracking gives who holds it (energy handed over from
+        another entry, by tracking key).
         """
         st = self.state
         owner = session_ts if session_ts is not None else (st.session.start_ts if st.session is not None else None)
@@ -1212,40 +1309,41 @@ class FordEvEngine(PricingMixin):
                 if f"kept_{key}" not in entry:
                     # Stored before 0.6.18, without tracking: all of it counts as still in the battery.
                     entry[f"kept_{key}"] = entry.get(key, 0.0)
-                entry[f"kept_{key}"] += kept.get(key, 0.0) if kept is not None else value
-                if opened and opened.get(key):
-                    entry[f"open_{key}"] = entry.get(f"open_{key}", 0.0) + opened[key]
+                if tracking is None:
+                    entry[f"kept_{key}"] += value
             entry[key] = entry.get(key, 0.0) + value
+        for name, value in (tracking or {}).items():
+            entry[name] = entry.get(name, 0.0) + value
         if self._owed_now is not None:
             self._owed_now.append((kind, dict(amounts)))
 
     def _move_owed(self, kind: str, amounts: dict[str, float], to_session: float) -> None:
         """Hand amounts owed without a session to a session that adopted their energy.
 
-        What is still in the battery goes along first, then what the open trip used; the rest of the
-        amount was used before, there as here.
+        Every holder's share goes along in proportion: both entries wait for the same price, so the
+        holders keep their totals.
         """
         st = self.state
         entry = next((e for e in st.unpriced if e["kind"] == kind and e.get("session") is None), None)
         if entry is None:
             return
-        kept: dict[str, float] = {}
-        opened: dict[str, float] = {}
+        tracking: dict[str, float] = {}
         for key, value in amounts.items():
-            entry[key] = entry.get(key, 0.0) - value
-            if key not in _OWED_ENERGY:
+            owed = entry.get(key, 0.0)
+            entry[key] = owed - value
+            if key not in _OWED_ENERGY or not value:
                 continue
             if f"kept_{key}" not in entry:
-                kept[key] = value  # stored before 0.6.18: all in the battery
+                tracking[f"kept_{key}"] = tracking.get(f"kept_{key}", 0.0) + value  # stored before 0.6.18
                 continue
-            kept[key] = min(value, max(entry[f"kept_{key}"], 0.0))
-            entry[f"kept_{key}"] -= kept[key]
-            opened[key] = min(value - kept[key], max(entry.get(f"open_{key}", 0.0), 0.0))
-            if opened[key]:
-                entry[f"open_{key}"] -= opened[key]
+            share = min(value / owed, 1.0) if owed > 0 else 1.0
+            for name in [n for n in entry if _tracking(n) and (n.endswith(f"_{key}") or n.startswith(f"to_{key}@"))]:
+                moved = entry[name] * share
+                entry[name] -= moved
+                tracking[name] = tracking.get(name, 0.0) + moved
         if not any(abs(v) > 1e-9 for k, v in entry.items() if k not in ("kind", "session") and not _tracking(k)):
             st.unpriced.remove(entry)
-        self._owe(kind, amounts, to_session, kept, opened)
+        self._owe(kind, amounts, to_session, tracking)
 
     @staticmethod
     def _owed_kwh(entry: dict[str, Any]) -> float:
@@ -1304,15 +1402,19 @@ class FordEvEngine(PricingMixin):
         return done
 
     def _settle_owed(self, entry: dict[str, Any], key: str, unit_price: float) -> float:
-        """Price one owed amount: what is still in the battery adds to its value, what was used
-        adds to the cost of driving. Returns the cost.
+        """Price one owed amount where its energy went, as if the price had been known when it was
+        charged. Returns the cost.
 
-        The open trip takes the part it used; a part used before it stays out of it. A trip closed
-        before the price arrived keeps the cost it was logged with.
+        What is still in the battery adds to its value; what was used adds to the cost of driving and
+        to whoever holds it: the open trip (through its cost at the close), a logged trip, parking,
+        the drive closed without distance, or the regeneration credit. While a trip is open, only its
+        own part is in its cost.
         """
         st = self.state
         owed = entry.pop(key)
         kept, opened = entry.pop(f"kept_{key}", None), entry.pop(f"open_{key}", 0.0)
+        prefix = f"to_{key}@"
+        held = {name.removeprefix(prefix): entry.pop(name) for name in [n for n in entry if n.startswith(prefix)]}
         cost = owed * unit_price
         if st.battery_value is None:
             # Valued later, at the average paid: this cost is part of it.
@@ -1324,17 +1426,55 @@ class FordEvEngine(PricingMixin):
         on_trip = st.trip_cost_start is not None
         in_battery = kept * unit_price
         by_trip = opened * unit_price if on_trip else 0.0
-        before = cost - in_battery - by_trip
         st.battery_value += in_battery
-        st.driving_cost += by_trip + before
+        st.driving_cost += cost - in_battery
         if on_trip:
-            st.trip_cost_start += before
+            st.trip_cost_start += cost - in_battery - by_trip
+        for holder, amount in held.items():
+            self._price_holder(holder, amount * unit_price)
         return cost
+
+    def _price_holder(self, holder: str, cost: float) -> None:
+        """Add a late-priced cost to what holds it (it is already in the cost of driving)."""
+        st = self.state
+        if holder == "parked":
+            st.parked_cost += cost
+        elif holder == "prov":
+            st.parked_cost += cost
+            p = st.provisional_trip
+            if p is not None:
+                # Booked as parked today: if the drive becomes a trip, taken back from today.
+                day = dt_util.now().date().isoformat()
+                priced = p.setdefault("priced_late", {})
+                priced[day] = priced.get(day, 0.0) + cost
+        elif holder == "regen":
+            if st.regen_kwh > 0:
+                st.regen_cost += cost
+        elif holder.startswith("trip|"):
+            _, end, band = holder.split("|", 2)
+            self._amend_trip_cost(float(end), band, cost)
+
+    def _amend_trip_cost(self, end_ts: float, band: str, cost: float) -> None:
+        """A late-priced cost of a logged trip: its log row, the last trip and its band."""
+        st = self.state
+        if band == "-":
+            if st.trips_no_temp is not None:
+                add_to(st.trips_no_temp, cost=cost)
+        elif band:
+            add_to_bin(st.temp_bins, band, cost=cost)
+        last = st.last_trip
+        if last is not None and float(last.get("end_ts") or 0.0) == end_ts and last.get("cost") is not None:
+            last["cost"] += cost
+            self._finish_trip_record(last)
+        logged = self.trip_log.find(end_ts)
+        if logged is not None and logged.get("cost") is not None:
+            logged["cost"] = round(logged["cost"] + cost, 4)
+            self.trip_log.changed()
 
     @staticmethod
     def _drop_owed(entry: dict[str, Any], key: str) -> None:
         """Forget an owed amount whose price is no longer configured."""
-        for name in (key, f"kept_{key}", f"open_{key}"):
+        for name in [key, *[n for n in entry if _tracking(n) and (n.endswith(f"_{key}") or n.startswith(f"to_{key}@"))]]:
             entry.pop(name, None)
 
     def _settle_in_session(self, owner: float | None, cost: float) -> None:
@@ -1828,6 +1968,9 @@ class FordEvEngine(PricingMixin):
             # The car moves again: a later position is no longer where the last logged trip ended,
             # and a later odometer reading is this drive's, not the one closed without distance.
             st.log_amend_end = st.odo_amend_end = None
+            if st.provisional_trip is not None:
+                # Its energy stays booked as parked, and so does what it holds of owed energy.
+                self._move_pending("prov", "parked", 1.0)
             st.provisional_trip = None
             if st.pending_trip_end_ts is not None and st.model.trip_start_ts is not None:
                 # Back on before the trip was closed (a short stop): the same trip goes on.
@@ -1841,7 +1984,7 @@ class FordEvEngine(PricingMixin):
                 )
                 st.trip_energy_start = st.soc.energy_used
                 st.trip_cost_start = st.driving_cost
-                self._end_owed_trip()
+                self._move_pending("open", "", 1.0)
                 st.trip_regen = st.trip_extra_kwh = st.trip_extra_cost = 0.0
                 st.trip_start_pos = position_of(self.fcq_state("tracker"))
                 st.trip_start_soc = self.current_soc()
@@ -1897,7 +2040,6 @@ class FordEvEngine(PricingMixin):
         st = self.state
         energy_start, cost_start = st.trip_energy_start, st.trip_cost_start
         st.trip_energy_start = st.trip_cost_start = None
-        self._end_owed_trip()
         # With the regeneration earlier trips left in the credit that this one used.
         extra_kwh, extra_cost, regen = st.trip_extra_kwh, st.trip_extra_cost, st.trip_regen
         st.trip_extra_kwh = st.trip_extra_cost = st.trip_regen = 0.0
@@ -1915,6 +2057,8 @@ class FordEvEngine(PricingMixin):
                 st.parked_energy += kwh
                 st.parked_cost += cost or 0.0
                 self._take_parked(kwh)
+            # Booked as parked, through the record of a drive closed without distance when there is one.
+            self._move_pending("open", ("prov" if km is not None else "parked") if kwh else "", 1.0)
             if km is not None:
                 # Or a drive whose odometer has not caught up yet: a later reading makes it a trip.
                 st.provisional_trip = {
@@ -1942,6 +2086,7 @@ class FordEvEngine(PricingMixin):
         # use it): its energy is this drive's, not the next one's.
         own = min(st.soc.regen_credit, regen) / 100 * self.capacity_kwh
         if own > 0 and kwh is not None:
+            self._regen_pending("open", own, kwh, cost)
             value = self._regen_value(own, kwh, cost)
             kwh -= own
             cost = cost - value if cost is not None else None
@@ -1949,6 +2094,7 @@ class FordEvEngine(PricingMixin):
             st.regen_cost += value
         self._log_trip(before, before.odo_accounted, odometer, end_ts, end_temp, kwh, cost,
                        start_pos, start_soc, via, soc_end, end_pos)
+        self._move_pending("open", self._trip_holder(st.last_trip or {}), 1.0)
 
     def _log_trip(
         self,

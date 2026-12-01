@@ -117,7 +117,7 @@ async def test_a_zero_tariff_found_at_start_is_saved(hass, fcq, hass_storage, fr
 # ---------------------------------------------------------------------- a late tariff: the battery's share
 
 
-async def test_late_tariff_values_only_what_is_still_in_the_battery(hass, fcq, hass_storage, freezer):
+async def test_late_tariff_values_only_what_is_still_in_the_battery_and_reprices_the_closed_trip(hass, fcq, hass_storage, freezer):
     # 30 kWh at no cost, then 20 kWh whose price comes later: 48 kWh in the battery at 80 %.
     entry = await _unpriced_charge(hass, fcq, freezer, "late_split", hass_storage)
     await drive(hass, freezer, fcq, 30, "1030", soc="60")  # 12 kWh, a quarter of the battery
@@ -129,7 +129,11 @@ async def test_late_tariff_values_only_what_is_still_in_the_battery(hass, fcq, h
     assert st.battery_value == pytest.approx(4.5)
     assert st.driving_cost == pytest.approx(1.5)
     assert st.cost == pytest.approx(st.driving_cost + st.battery_value)
-    assert st.last_trip["cost"] == 0  # a trip closed before the price keeps its logged cost
+    # The trip closed before the price took that quarter: its row, the last trip and its band.
+    assert st.last_trip["cost"] == pytest.approx(1.5)
+    assert st.temp_bins[st.last_trip["bin"]]["cost"] == pytest.approx(1.5)
+    assert engine_of(entry).trip_log.records[-1]["cost"] == pytest.approx(1.5)
+    assert "1.50 EUR" in st.last_trip["summary"]
     assert st.unpriced == []
 
 
