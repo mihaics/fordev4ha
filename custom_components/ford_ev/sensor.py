@@ -35,7 +35,7 @@ from .const import CONF_FUEL_CO2, CONF_GRID_CO2, CONF_SOLAR_POWER_ENTITY
 from .periods import LIFETIME, period_value
 from .trips import BIN_WIDTH_C, WEEK_S, bin_rows, measured_consumption, speed_rows, trip_statistics
 from .range_model import BY_TEMPERATURE, climate_kw, drive_kwh, model_soc, predicted_kwh_per_km
-from .units import state_km, state_number
+from .units import state_km, state_number, state_time
 
 # data_age is the only polled sensor.
 SCAN_INTERVAL = timedelta(minutes=5)
@@ -113,8 +113,7 @@ def _car_km_per_percent(engine: FordEvEngine) -> float | None:
 
 
 def _data_age(engine: FordEvEngine) -> float | None:
-    state = engine.fcq_state("lastrefresh")
-    when = dt_util.parse_datetime(state.state) if state is not None else None
+    when = state_time(engine.fcq_state("lastrefresh"))
     if when is None:
         return None
     return max((dt_util.utcnow() - when).total_seconds() / 60, 0.0)

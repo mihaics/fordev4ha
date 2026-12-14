@@ -29,7 +29,7 @@ from .const import (
 from .engine import FordEvEngine, signal_event
 from .notify import async_send
 from .periods import period_start, period_value
-from .units import state_km, state_number
+from .units import state_km, state_number, state_time
 
 EVENT_TYPES: dict[str, list[str]] = {
     "alert": ["unlocked", "open", "warning_light", "data_stale", "night_activity", "plug_in_reminder"],
@@ -287,8 +287,7 @@ class AlertManager:
 
     @callback
     def _check_no_update(self, _now: datetime) -> None:
-        state = self.engine.fcq_state("lastrefresh")
-        when = dt_util.parse_datetime(state.state) if state is not None else None
+        when = state_time(self.engine.fcq_state("lastrefresh"))
         if when is None:
             return
         armed = self.engine.state.alerts_armed

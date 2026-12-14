@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime
 
 from homeassistant.const import (
     ATTR_UNIT_OF_MEASUREMENT,
@@ -12,6 +13,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import State
+from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import DistanceConverter, TemperatureConverter
 
 _INVALID = (STATE_UNKNOWN, STATE_UNAVAILABLE, "", None)
@@ -33,6 +35,15 @@ def state_number(state: State | None) -> float | None:
     if state is None:
         return None
     return _number(state.state)
+
+
+def state_time(state: State | None) -> datetime | None:
+    """Return a timestamp state as a time with its zone, or None. A time without an offset is taken
+    as UTC: subtracting it from the time now would fail."""
+    when = dt_util.parse_datetime(state.state) if state is not None else None
+    if when is not None and when.tzinfo is None:
+        when = when.replace(tzinfo=dt_util.UTC)
+    return when
 
 
 def state_soc(state: State | None) -> float | None:
