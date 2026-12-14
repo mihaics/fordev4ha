@@ -71,12 +71,14 @@ from .range_model import (
 from .state import STORAGE_VERSION, ChargingSession, EngineState
 from .trip_log import LATE_POSITION_S, Position, TripLog, build_record, position_of
 from .trips import TRIP_LOG_SIZE, add_to, add_to_bin, bin_key, speed_key
-from .units import state_celsius, state_km, state_number, to_celsius, weather_celsius
+from .units import state_celsius, state_km, state_soc, to_celsius, weather_celsius
 
 _LOGGER = logging.getLogger(__name__)
 
 SESSION_END_DELAY_S = 120
 TRIP_END_DELAY_S = 120
+# An odometer that goes back by more than this started again; less is a reading's rounding.
+ODOMETER_BACK_KM = 1.0
 # The car reports the state of charge later than the ignition: a drop this soon after a trip is the trip's.
 TRIP_LATE_ENERGY_S = 1800
 # An odometer this much above the last trip's end, before the ignition is on again, is that trip's.
@@ -171,6 +173,8 @@ class FordEvEngine(PricingMixin):
         # Time and power of the last solar change; the surplus added up is in the state.
         self._solar_last_ts = 0.0
         self._solar_kw = 0.0
+        # An odometer reading that went back, held until the next one confirms it; not persisted.
+        self._odometer_drop: float | None = None
         # The step's surplus, split where a price changed; not persisted.
         self._solar_parts: list[tuple[float, dict[str, list[float]]]] | None = None
         # Power of the running charge, from the last step of the charger counter; not persisted.
@@ -231,6 +235,9 @@ class FordEvEngine(PricingMixin):
             for record in self.trip_log.records:
                 if record.get("temp") is None and record.get("kwh") is not None:
                     add_to(self.state.trips_no_temp, km=record["km"], kwh=record["kwh"], cost=record.get("cost") or 0.0)
+        if self.state.unpriced:
+            # A price found now lands in the report period it arrived in, as it does while running.
+            self._roll()
         self._price_unpriced()
         self._ensure_cost_seed()
         self._ensure_solar_savings()
@@ -244,6 +251,7 @@ class FordEvEngine(PricingMixin):
             )
         self._follow_capacity()
         self._open_downtime_record()
+        self._open_running_trip()
         self._catch_up()
         self._recover_session()
         self._recover_trip()
@@ -277,13 +285,13 @@ class FordEvEngine(PricingMixin):
         # Home Assistant stopping does not unload the entry: keep the solar surplus added up to now.
         self._unsubs.append(self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._on_ha_stop))
         self._unsubs.append(async_track_time_change(self.hass, self._on_forecast_time, minute=7, second=0))
-        soc = state_number(self.fcq_state("soc"))
+        soc = state_soc(self.fcq_state("soc"))
         if soc is not None and soc >= SOC_FULL:
             self._start_calibration_timer()
         self._roll()
         odometer = state_km(self.fcq_state("odometer"))
         if odometer is not None:
-            self.state.last_odometer_km = odometer
+            self._set_odometer(odometer)
             self._roll()
             self._reconcile_provisional(odometer)
             self._amend_trip_distance(odometer)
@@ -372,7 +380,7 @@ class FordEvEngine(PricingMixin):
         reading = self._charger_reading(charging)
         if reading is not None and st.charger_last_reading is not None and reading != st.charger_last_reading:
             self._on_charger(reading, self._session_dc(charging))
-        soc = state_number(self.fcq_state("soc"))
+        soc = state_soc(self.fcq_state("soc"))
         if soc is not None and st.soc.last_soc is not None and soc != st.soc.last_soc:
             self._on_soc(soc)
 
@@ -438,7 +446,7 @@ class FordEvEngine(PricingMixin):
 
     def current_soc(self) -> float | None:
         """Car SoC now, or the last known one."""
-        soc = state_number(self.fcq_state("soc"))
+        soc = state_soc(self.fcq_state("soc"))
         return soc if soc is not None else self.state.soc.last_soc
 
     def _ensure_cost_seed(self) -> bool:
@@ -574,8 +582,7 @@ class FordEvEngine(PricingMixin):
         if st.billed_energy_home is not None:
             totals["billed_energy_home"] = st.billed_energy_home
         if st.last_odometer_km is not None:
-            totals["odometer"] = st.last_odometer_km
-            totals["distance"] = st.last_odometer_km
+            totals["odometer"] = totals["distance"] = st.last_odometer_km + st.odometer_offset
         return totals
 
     def set_setting(self, name: str, value: Any) -> None:
@@ -606,7 +613,7 @@ class FordEvEngine(PricingMixin):
 
     def _init_baselines(self) -> None:
         if self.state.soc.last_soc is None:
-            soc = state_number(self.fcq_state("soc"))
+            soc = state_soc(self.fcq_state("soc"))
             if soc is not None:
                 self.state.soc.last_soc = soc
         if self.state.charger_last_reading is None:
@@ -643,6 +650,9 @@ class FordEvEngine(PricingMixin):
         value = state.attributes.get("chargerEnergyOutput")  # type: ignore[union-attr]
         if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
             return None
+        # A meter counts up from zero: a value below it is not a reading, and is not a baseline either.
+        if value < 0:
+            return None
         return float(value)
 
     # ------------------------------------------------------------------ state changes
@@ -674,7 +684,7 @@ class FordEvEngine(PricingMixin):
     def handle_fcq_change(self, key: str, prev: str | None, new_state: State) -> None:
         """React to one FCQ state change. prev is the last valid state before it."""
         if key == "soc":
-            soc = state_number(new_state)
+            soc = state_soc(new_state)
             if soc is not None:
                 self._on_soc(soc)
         elif key == "elvehcharging":
@@ -708,13 +718,34 @@ class FordEvEngine(PricingMixin):
     def _on_odometer(self, odometer_km: float) -> None:
         # Roll first, so distance driven before a missed period boundary stays in that period.
         self._roll()
-        self.state.last_odometer_km = odometer_km
+        self._set_odometer(odometer_km)
         self._reconcile_provisional(odometer_km)
         self._amend_trip_distance(odometer_km)
         if self.state.pending_trip_end_ts is not None and self._trip_end_timer is None:
             # A trip was waiting for the odometer (FCQ not loaded yet after a restart).
             self._account_trip(self.state.pending_trip_end_ts)
         self.save()
+
+    def _set_odometer(self, odometer_km: float) -> None:
+        """Take an odometer reading.
+
+        One that went back by more than ODOMETER_BACK_KM is held until the next reading: back on the
+        old scale it was a bad reading and is dropped; still below it, the odometer started again (a
+        new instrument cluster) and the offset takes the drop, so the km tracked go on from where they
+        were. The first reading is where the range model starts when the odometer was not known as it
+        was seeded and no trip is open.
+        """
+        st = self.state
+        last = st.last_odometer_km
+        if last is not None and odometer_km < last - ODOMETER_BACK_KM:
+            if self._odometer_drop is None:
+                self._odometer_drop = odometer_km
+                return
+            st.odometer_offset += last - self._odometer_drop
+        self._odometer_drop = None
+        st.last_odometer_km = odometer_km
+        if st.model.odo_accounted is None and st.model.trip_start_ts is None and st.pending_trip_end_ts is None:
+            st.model = replace(st.model, odo_accounted=odometer_km)
 
     def _on_soc(self, soc: float) -> None:
         self._roll()
@@ -1656,7 +1687,8 @@ class FordEvEngine(PricingMixin):
         if odometer_km > current:
             raise ValueError(f"{odometer_km:g} km is more than the odometer now, {current:g} km")
         self._roll()
-        self.state.periods = set_distance_start(self.state.periods, period, odometer_km)
+        # The car's odometer, on the scale of the km tracked.
+        self.state.periods = set_distance_start(self.state.periods, period, odometer_km + self.state.odometer_offset)
         self.notify_listeners()
         self.save()
 
@@ -2122,6 +2154,7 @@ class FordEvEngine(PricingMixin):
                 )
                 st.trip_energy_start = st.soc.energy_used
                 st.trip_cost_start = st.driving_cost
+                st.trip_start_unknown = False
                 self._move_pending("open", "", 1.0)
                 st.trip_regen = st.trip_extra_kwh = st.trip_extra_cost = 0.0
                 st.trip_start_pos = position_of(self.fcq_state("tracker"))
@@ -2154,6 +2187,10 @@ class FordEvEngine(PricingMixin):
             self.save()
             return
         st.pending_trip_end_ts = None
+        if st.trip_start_unknown:
+            # Begun while Home Assistant was stopped: a trip of unknown start, as a drive while stopped is.
+            st.model = replace(st.model, trip_start_ts=None, trip_start_temp=None)
+            st.trip_start_unknown = False
         temp = self.current_temp_c()
         before = st.model
         st.model = account_trip(
@@ -2375,10 +2412,26 @@ class FordEvEngine(PricingMixin):
         if st.model.trip_start_ts is not None and ignition is not None and ignition.state == "OFF":
             self._account_trip(ignition.last_changed.timestamp())
 
+    def _open_running_trip(self) -> None:
+        """The ignition is on as Home Assistant starts, with no trip open: no change will report it,
+        so the drive is opened now, as a first value after a restart opens it. Before the catch-up:
+        the energy used while stopped is the drive's, as its distance since the last trip is."""
+        st = self.state
+        ignition = self.fcq_state("ignitionstatus")
+        if st.model.trip_start_ts is not None or not _valid(ignition) or ignition.state == "OFF":  # type: ignore[union-attr]
+            return
+        odometer, soc = state_km(self.fcq_state("odometer")), state_soc(self.fcq_state("soc"))
+        moved = (odometer is not None and st.last_odometer_km is not None and odometer > st.last_odometer_km) or (
+            soc is not None and st.soc.last_soc is not None and soc < st.soc.last_soc
+        )
+        self._on_ignition(None, ignition)  # type: ignore[arg-type]
+        # Driven while stopped: the drive began before the ignition was seen on.
+        st.trip_start_unknown = moved
+
     # ------------------------------------------------------------------ range model
 
     def _seeded_model(self, avg_speed: float | None = None) -> RangeModelState:
-        soc = state_number(self.fcq_state("soc"))
+        soc = state_soc(self.fcq_state("soc"))
         temp = self.current_temp_c()
         speed = avg_speed if avg_speed is not None else RangeModelState().avg_speed
         settings = self.state.settings
@@ -2420,7 +2473,7 @@ class FordEvEngine(PricingMixin):
     @callback
     def _on_calibration_timer(self, _now: datetime) -> None:
         self._calibration_timer = None
-        soc = state_number(self.fcq_state("soc"))
+        soc = state_soc(self.fcq_state("soc"))
         now_ts = dt_util.utcnow().timestamp()
         if soc is None or soc < SOC_FULL:
             return

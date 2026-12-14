@@ -115,6 +115,11 @@ class EngineState:
     settings: Settings = field(default_factory=Settings)
     pending_trip_end_ts: float | None = None
     last_odometer_km: float | None = None
+    # Added to the odometer for the km tracked: after an odometer that went back (a new instrument
+    # cluster) the distance goes on from where it was.
+    odometer_offset: float = 0.0
+    # The open trip began while Home Assistant was stopped: its start, duration and speed are not known.
+    trip_start_unknown: bool = False
     alerts_armed: dict[str, bool] = field(default_factory=dict)
     # Money value of the energy now in the battery; None until cost tracking is seeded.
     battery_value: float | None = None

@@ -35,6 +35,13 @@ def state_number(state: State | None) -> float | None:
     return _number(state.state)
 
 
+def state_soc(state: State | None) -> float | None:
+    """Return a state of charge in %, or None as for state_number and also outside 0-100, which no
+    battery reports."""
+    value = state_number(state)
+    return value if value is not None and 0 <= value <= 100 else None
+
+
 def to_km(value: float, unit: str | None) -> float:
     """Convert a distance to km. A missing unit means km."""
     if unit is None or unit == UnitOfLength.KILOMETERS:
