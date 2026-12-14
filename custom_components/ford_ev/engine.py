@@ -472,6 +472,15 @@ class FordEvEngine(PricingMixin):
         # That is per kWh at the charger; the battery's kWh, which energy used counts, cost more.
         price /= self._efficiency()
         energy = max(st.soc.last_soc - st.soc.regen_credit, 0.0) / 100 * self.capacity_kwh
+        # Every kWh the battery has held since tracking began is one pool: what was charged since then
+        # at the average paid for it, the rest at that price. A cost already paid is not lost.
+        held = energy + st.soc.energy_used
+        charger_kwh = st.charger_energy - st.past_charger_energy
+        if held > 0 and charger_kwh > 0:
+            efficiency = self._efficiency()
+            charged = min(charger_kwh * efficiency, held)
+            paid = (st.cost - st.past_cost) / (charger_kwh * efficiency)
+            price = ((held - charged) * price + charged * paid) / held
         st.battery_value = energy * price
         st.driving_cost = st.soc.energy_used * price
         st.parked_cost = st.parked_energy * price
