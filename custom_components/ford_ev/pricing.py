@@ -51,6 +51,10 @@ class PricingMixin:
     capacity_kwh: float
     _solar_last_ts: float
     _solar_kw: float
+    # The step's surplus profile split where a charging price changed, as (start, profile) in time
+    # order: a step is priced part by part, so solar is set against the grid price of its own time.
+    # None when the split is not known (after a restart): the step is priced over its whole time.
+    _solar_parts: list[tuple[float, dict[str, list[float]]]] | None
 
     def _configured_price(self, entity_key: str, fixed_key: str) -> float | None:
         entity_id = self.config.get(entity_key)
@@ -245,6 +249,7 @@ class PricingMixin:
         self.state.solar_start_ts = self._solar_last_ts = now_ts
         self.state.solar_kwh = 0.0
         self.state.solar_profile = {}
+        self._solar_parts = [(now_ts, {})]
         self._solar_kw = self.solar_surplus_kw() or 0.0
 
     def _solar_flush(self, now_ts: float) -> None:
@@ -254,11 +259,49 @@ class PricingMixin:
         self.state.solar_kwh += self._solar_kw * seconds / 3600
         if seconds > 0:
             profile = self.state.solar_profile if self.state.solar_profile is not None else {}
-            entry = profile.setdefault(solar_level(self._solar_kw), [0.0, 0.0])
+            level, kwh = solar_level(self._solar_kw), self._solar_kw * seconds / 3600
+            entry = profile.setdefault(level, [0.0, 0.0])
             entry[0] += seconds
-            entry[1] += self._solar_kw * seconds / 3600
+            entry[1] += kwh
             self.state.solar_profile = profile
+            if self._solar_parts:
+                part = self._solar_parts[-1][1].setdefault(level, [0.0, 0.0])
+                part[0] += seconds
+                part[1] += kwh
         self._solar_last_ts = now_ts
+
+    def _solar_split(self, now_ts: float) -> None:
+        """A charging price changed: the surplus from now on is a new part of the step."""
+        if self.state.solar_start_ts is None or not self._solar_parts:
+            return
+        if now_ts - self.state.solar_start_ts > SOLAR_WINDOW_MAX_S:
+            # A step this long is priced over its whole time: no parts to keep adding.
+            self._solar_parts = None
+            return
+        self._solar_flush(now_ts)
+        if now_ts > self._solar_parts[-1][0]:
+            self._solar_parts.append((now_ts, {}))
+
+    def _solar_step_parts(self, since: float | None, now_ts: float) -> list[tuple[float, float, dict[str, list[float]]]] | None:
+        """The surplus of the step since `since` per price part, as (start, end, profile); None when it
+        has a single part or was not followed over all of it, or is longer than SOLAR_WINDOW_MAX_S."""
+        parts, st = self._solar_parts, self.state
+        if (
+            not parts
+            or len(parts) < 2
+            or since is None
+            or st.solar_start_ts is None
+            or abs(st.solar_start_ts - since) > 1.0
+            or now_ts - since > SOLAR_WINDOW_MAX_S
+            or not self.config.get(CONF_SOLAR_POWER_ENTITY)
+        ):
+            return None
+        self._solar_flush(now_ts)
+        ends = [start for start, _ in parts[1:]] + [now_ts]
+        return [
+            (max(start, since), end, {level: list(value) for level, value in profile.items()})
+            for (start, profile), end in zip(parts, ends, strict=True)
+        ]
 
     def _solar_resume(self, now_ts: float) -> None:
         """Go on adding up the solar surplus after a restart: the time stopped counts nothing."""
@@ -270,6 +313,8 @@ class PricingMixin:
             seconds = max(now_ts - st.solar_start_ts, 0.0)
             kw = st.solar_kwh / (seconds / 3600) if seconds > 0 else 0.0
             st.solar_profile = {solar_level(kw): [seconds, st.solar_kwh]} if kw > 0 else {}
+        # Where a price changed in the step before the restart is not known.
+        self._solar_parts = None
         self._solar_last_ts = now_ts
         self._solar_kw = self.solar_surplus_kw() or 0.0
 
@@ -287,6 +332,11 @@ class PricingMixin:
             share = st.solar_kwh / before
             taken = {level: [s * (1 - share), e * (1 - share)] for level, (s, e) in st.solar_profile.items()}
             st.solar_profile = {level: [s * share, e * share] for level, (s, e) in st.solar_profile.items()}
+            if self._solar_parts:
+                self._solar_parts = [
+                    (start, {level: [s * share, e * share] for level, (s, e) in profile.items()})
+                    for start, profile in self._solar_parts
+                ]
         return taken
 
     @callback

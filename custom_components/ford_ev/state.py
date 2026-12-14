@@ -95,6 +95,10 @@ class EngineState:
     cost: float = 0.0
     cost_home: float = 0.0
     cost_public: float = 0.0
+    # The part of charger_energy and cost entered as past charges: the battery's first valuation
+    # leaves it out, since that energy may have been used before tracking started.
+    past_charger_energy: float = 0.0
+    past_cost: float = 0.0
     # What is owed for energy charged while a configured price had no value, one entry per kind
     # (home, public) and session (its start_ts, or None): grid_kwh, solar_kwh, public_kwh waiting
     # for their price; for the solar savings, savings (known part) and savings_grid_kwh /
