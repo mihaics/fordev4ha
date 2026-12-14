@@ -422,12 +422,18 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       // A failed subscription is tried again when the card is shown again, not on every state change.
       this._subscribeFailed = false;
       if (this._hass) this._subscribe();
+      // The map is removed when the card leaves the page; it is made again when the card returns.
+      if (this._mapEl && !this._map) this._renderMap();
     }
 
     disconnectedCallback() {
       this._resize?.disconnect();
       this._unsub?.();
       this._unsub = null;
+      // Free the map's WebGL context, observers and listeners; a card kept for later would hold them otherwise.
+      this._map?.remove();
+      this._map = null;
+      this._style = null;
     }
 
     // ---------------------------------------------------------------- data
@@ -865,7 +871,15 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
 
     _createMap(maplibregl) {
       this._style = this._styleUrl();
-      const map = new maplibregl.Map({ container: this._mapEl, style: this._style, center: [0, 20], zoom: 1, attributionControl: { compact: true } });
+      const map = new maplibregl.Map({
+        container: this._mapEl,
+        style: this._style,
+        center: [0, 20],
+        zoom: 1,
+        pitch: this._3d ? PITCH_3D : 0,
+        bearing: this._3d ? -20 : 0,
+        attributionControl: { compact: true },
+      });
       this._map = map;
       map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-right");
       map.on("style.load", () => {
@@ -886,13 +900,17 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
         else popup.remove();
       });
       map.on("mouseout", () => popup.remove());
-      requestAnimationFrame(() => map.resize());
+      requestAnimationFrame(() => {
+        if (this._map === map) map.resize();
+      });
     }
 
     async _renderMap() {
       let maplibregl;
       try {
         maplibregl = await loadMaplibre();
+        // Removed from the page while the library loaded: no map now, connectedCallback makes it on return.
+        if (!this.isConnected) return;
         if (!this._map) this._createMap(maplibregl);
       } catch (err) {
         this._mapEl.innerHTML = `<div class="error">${escapeHtml(err?.message || String(err))}</div>`;
