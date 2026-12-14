@@ -146,7 +146,7 @@ async def twins(hass, fcq, freezer, steps, opts, start_at, price_at_start, base:
 @given(
     # Mostly no price at the start and prices arriving during restarts: energy owed and settled at a
     # start after a period boundary is the case where a restart has changed where an amount lands.
-    steps=actions(size=12, set_prices=False),
+    steps=actions(size=12, set_prices=False, owed_restarts=True),
     start_at=START,
     price_at_start=st.sampled_from([None, None, None, 0.25]),
     public=st.sampled_from([0.5, 3.0]),

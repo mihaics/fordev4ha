@@ -185,11 +185,13 @@ def actions(
     set_prices: bool = True,
     max_step_minutes: int = 600,
     min_changes: int = 0,
+    owed_restarts: bool = False,
     size: int = 12,
 ) -> st.SearchStrategy[list[Any]]:
     """Random use, as charging sessions, drives and single actions, with other events within sessions
     and drives. clean: what Oracle can follow (fixed prices, no solar, no bad readings, restarts that
-    change nothing). min_changes: changes within each charging step at least."""
+    change nothing). min_changes: changes within each charging step at least. owed_restarts: also a
+    charge at home, then a restart during which the price arrives, after some hours stopped."""
     changes = st.just(()) if clean else st.lists(CHANGE if min_changes == 0 else CHANGE_NO_TRACKER, min_size=min_changes, max_size=2).map(tuple)
     charge_step = st.builds(ChargeStep, minutes=st.integers(1, max_step_minutes), pct=st.integers(0, 30), changes=changes)
     drive_step = st.builds(
@@ -252,7 +254,17 @@ def actions(
         st.sampled_from([[IgnitionOff()], [IgnitionOff()], []]) if clean else st.one_of(st.builds(lambda o: [o], st.builds(IgnitionOff, late_km=st.integers(0, 10), late_drop=st.integers(0, 3))), st.just([])),
     ).map(lambda t: [*t[0], IgnitionOn(), *t[1], *t[2]])
     single = st.one_of(event, st.just(Unplug()), st.builds(IgnitionOff)).map(lambda a: [a])
-    blocks = st.lists(st.one_of(session, drive, single), min_size=1, max_size=size)
+    kinds = [session, drive, single]
+    if owed_restarts and restarts and not clean:
+        kinds.append(
+            st.tuples(
+                st.builds(Plug, home=st.just(True), dc=st.booleans()),
+                st.builds(ChargeStep, minutes=st.integers(10, 240), pct=st.integers(1, 30)),
+                st.sampled_from([[Unplug()], []]),
+                st.builds(Restart, price=PRICES, hours=st.sampled_from([5, 30, 24 * 10])),
+            ).map(lambda t: [t[0], t[1], *t[2], t[3]])
+        )
+    blocks = st.lists(st.one_of(*kinds), min_size=1, max_size=size)
     return blocks.map(lambda bs: [a for b in bs for a in b])
 
 
