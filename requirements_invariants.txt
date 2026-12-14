@@ -1,0 +1,2 @@
+-r requirements_test.txt
+hypothesis==6.173.3
