@@ -197,3 +197,17 @@ test("the range summary shows a reading without a value as -, not 0", () => {
   }
   assert.match(range.content, /has_value\('sensor\.fcq_car1_soc'\)/);
 });
+
+test("consumption shows the unit the entity is displayed in, not a fixed kWh/100 km", () => {
+  const view = buildDashboard(fakeHass(1), {}).views[0];
+  const id = "sensor.ford_ev_car_1_model_consumption";
+  const card = view.sections.flatMap((s) => s.cards).find((c) => c.type === "markdown" && c.content.includes("**Consumption:**"));
+  const range = card.content.split("**Consumption:**")[1].split(" (driving")[0];
+  assert.ok(range.includes(`state_attr('${id}', 'unit_of_measurement')`), range);
+  assert.ok(!range.includes("kWh/100 km"), range);
+  const titles = view.sections.flatMap((s) => s.cards.filter((c) => c.type === "tile").map((c) => c.name));
+  const consumption = ["consumption_week", "consumption_month", "consumption_year", "consumption_by_temperature"];
+  const tiles = view.sections.flatMap((s) => s.cards.filter((c) => c.type === "tile" && consumption.some((k) => c.entity.endsWith(k))));
+  assert.equal(tiles.length, 4, titles.join(", "));
+  for (const tile of tiles) assert.ok(!tile.name.includes("kWh"), tile.name);
+});

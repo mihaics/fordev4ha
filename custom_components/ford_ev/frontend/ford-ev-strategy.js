@@ -85,7 +85,7 @@ function rangeMarkdown(o, f) {
   return `{% set cal = states('${o.calibrations}') | int(0) %}{% if cal == 0 %}**Not calibrated yet: charge to 100 % once.**
 
 {% endif %}**Now:** ${reading(o.outside_temperature, 1)}, climate ${climate} at ${reading(o.climate_setpoint, 1)}, average ${attr(o.model_consumption, "average_speed")} km/h.
-**Consumption:** ${reading(o.model_consumption, 1, " kWh/100 km")} (driving ${attr(o.model_consumption, "driving")}, climate ${attr(o.model_consumption, "climate")}).
+**Consumption:** ${reading(o.model_consumption, 1)} (driving ${attr(o.model_consumption, "driving")}, climate ${attr(o.model_consumption, "climate")}).
 **Battery level:** model ${reading(o.model_soc, 0, " %")}${carSoc}.
 
 | Outside | Range at 100 % | kWh/100 km |
@@ -207,12 +207,12 @@ export function buildView(vehicle) {
       tile(o.distance_day, "km today"),
       tile(o.distance_week, "km this week"),
       tile(o.distance_month, "km this month"),
-      tile(o.consumption_week, "kWh/100 km week"),
-      tile(o.consumption_month, "kWh/100 km month"),
+      tile(o.consumption_week, "Consumption this week"),
+      tile(o.consumption_month, "Consumption this month"),
       tile(o.car_full_range, "Car range at 100 %"),
       tile(o.distance_year, "km this year"),
-      tile(o.consumption_year, "kWh/100 km year"),
-      tile(o.consumption_by_temperature, "kWh/100 km on trips"),
+      tile(o.consumption_year, "Consumption this year"),
+      tile(o.consumption_by_temperature, "Consumption on trips"),
       tile(o.parked_energy, "Used while parked"),
       tile(o.days_of_range, "Days of range"),
       tile(o.trips, "Trips, 7 days"),
