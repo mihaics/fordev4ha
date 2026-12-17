@@ -24,13 +24,22 @@ UNLOCKED = "UNLOCKED"
 _COORDINATOR_KEY = "coordinator"
 
 
+def _entry_ids(device: dr.DeviceEntry) -> list[str]:
+    """The device's config entries."""
+    # Newer Home Assistant gives a device one config entry, as config_entry_id; config_entries
+    # is deprecated there and logs a warning.
+    if hasattr(device, "config_entry_id"):
+        return [device.config_entry_id] if device.config_entry_id else []
+    return list(device.config_entries)
+
+
 def fcq_coordinator(hass: HomeAssistant, device_id: str) -> Any | None:
     """FCQ's data coordinator for the vehicle on this device, while FCQ is loaded."""
     device = dr.async_get(hass).async_get(device_id)
     domain_data = hass.data.get(FCQ_DOMAIN)
     if device is None or not isinstance(domain_data, Mapping):
         return None
-    for entry_id in device.config_entries:
+    for entry_id in _entry_ids(device):
         entry_data = domain_data.get(entry_id)
         if not isinstance(entry_data, Mapping):
             continue

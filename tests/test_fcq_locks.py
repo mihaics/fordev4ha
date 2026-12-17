@@ -118,7 +118,7 @@ def test_no_readings():
     assert door_lock(data([])) is None
 
 
-async def test_lock_from_fcq_data_when_its_sensor_is_missing(hass, fcq):
+async def test_lock_from_fcq_data_when_its_sensor_is_missing(hass, fcq, caplog):
     await no_fcq_lock_sensor(fcq)
     coordinator = FakeCoordinator(doors())
     install(hass, fcq, coordinator)
@@ -129,6 +129,8 @@ async def test_lock_from_fcq_data_when_its_sensor_is_missing(hass, fcq):
     await hass.async_block_till_done()
     assert lock(hass).state == "partly_locked"
     assert lock(hass).attributes["frontLeft"] == "UNLOCKED"
+    # Finding FCQ's config entry uses no deprecated device registry API.
+    assert "DeviceEntry.config_entries" not in caplog.text
 
 
 async def test_unlocked_alert_from_fcq_data(hass, fcq, freezer):
