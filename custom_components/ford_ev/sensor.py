@@ -41,6 +41,8 @@ from .units import state_km, state_number, state_time
 SCAN_INTERVAL = timedelta(minutes=5)
 MIN_CONSUMPTION_KM = 10
 CHARGING_STATES = {"A": "unplugged", "B": "plugged", "C": "charging"}
+LOCK_STATES = {"LOCKED": "locked", "PARTLY_LOCKED": "partly_locked", "UNLOCKED": "unlocked"}
+_NOT_DOORS = {"friendly_name", "icon", "unit_of_measurement", "device_class"}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -209,6 +211,19 @@ def _cycle_attrs(engine: FordEvEngine) -> dict[str, Any]:
 def _last_charge(engine: FordEvEngine) -> str | None:
     last = engine.state.last_session
     return str(last.get("summary", ""))[:255] if last else None
+
+
+def _door_lock(engine: FordEvEngine) -> str | None:
+    state = engine.fcq_state("doorlock")
+    return LOCK_STATES.get(state.state) if state is not None else None
+
+
+def _door_lock_attrs(engine: FordEvEngine) -> dict[str, Any]:
+    """Each door's lock."""
+    state = engine.fcq_state("doorlock")
+    if state is None:
+        return {}
+    return {k: v for k, v in state.attributes.items() if k not in _NOT_DOORS and isinstance(v, str)}
 
 
 def _charge_end(engine: FordEvEngine) -> datetime | None:
@@ -868,6 +883,13 @@ SENSORS: tuple[FordEvSensorDescription, ...] = (
         options=list(CHARGING_STATES.values()),
     ),
     FordEvSensorDescription(key="charge_end", value_fn=_charge_end, device_class=SensorDeviceClass.TIMESTAMP),
+    FordEvSensorDescription(
+        key="door_lock",
+        value_fn=_door_lock,
+        attrs_fn=_door_lock_attrs,
+        device_class=SensorDeviceClass.ENUM,
+        options=list(LOCK_STATES.values()),
+    ),
     FordEvSensorDescription(
         key="data_age",
         value_fn=_data_age,

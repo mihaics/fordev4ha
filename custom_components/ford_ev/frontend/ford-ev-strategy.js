@@ -194,7 +194,7 @@ export function buildView(vehicle) {
       o.charge_end && o.charging_state
         ? { ...tile(o.charge_end, "Charging ends"), visibility: [{ condition: "state", entity: o.charging_state, state: "charging" }] }
         : null,
-      tile(f.doorlock, "Locks"),
+      tile(o.door_lock || f.doorlock, "Locks"),
       tile(f.doorstatus, "Doors"),
       tile(f.windowposition, "Windows"),
       tile(f.ignitionstatus, "Ignition"),

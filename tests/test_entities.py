@@ -17,7 +17,7 @@ SENSOR_KEYS = [
     "energy_used_week", "energy_used_month", "charger_energy_week", "charger_energy_month",
     "charger_energy_home_week", "charger_energy_home_month", "cost_week", "cost_month",
     "consumption_week", "consumption_month", "car_full_range", "car_km_per_percent",
-    "charging_state", "charge_end", "data_age", "last_charge", "outside_temperature",
+    "charging_state", "charge_end", "door_lock", "data_age", "last_charge", "outside_temperature",
     "model_consumption", "model_soc", "model_range", "model_range_full", "model_range_full_tomorrow",
     "drive_factor", "climate_factor", "cycle_error", "calibrations", "last_calibration",
 ]

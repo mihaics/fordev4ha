@@ -8,7 +8,7 @@ const OURS = [
   "distance_day", "distance_week", "distance_month", "energy_used_week", "energy_used_month",
   "charger_energy_week", "charger_energy_month", "charger_energy_home_week", "charger_energy_home_month",
   "cost_week", "cost_month", "consumption_week", "consumption_month", "car_full_range", "car_km_per_percent",
-  "charging_state", "charge_end", "data_age", "last_charge", "outside_temperature", "model_consumption", "model_soc",
+  "charging_state", "charge_end", "door_lock", "data_age", "last_charge", "outside_temperature", "model_consumption", "model_soc",
   "model_range", "model_range_full", "model_range_full_tomorrow", "drive_factor", "climate_factor",
   "cycle_error", "calibrations", "last_calibration", "charging_session", "charge_target",
   "plug_in_reminder_soc", "climate_setpoint", "climate_on", "notify_charging", "notify_unlocked",
@@ -80,6 +80,14 @@ test("charge end tile is shown only while charging", () => {
   const tile = now.cards.find((c) => c.entity === "sensor.ford_ev_car_1_charge_end");
   assert.ok(tile);
   assert.deepEqual(tile.visibility, [{ condition: "state", entity: "sensor.ford_ev_car_1_charging_state", state: "charging" }]);
+});
+
+test("locks tile shows our lock sensor, else FCQ's", () => {
+  const locks = (hass) => buildDashboard(hass, {}).views[0].sections[0].cards.find((c) => c.name === "Locks").entity;
+  assert.equal(locks(fakeHass(1)), "sensor.ford_ev_car_1_door_lock");
+  const hass = fakeHass(1);
+  delete hass.entities["sensor.ford_ev_car_1_door_lock"];
+  assert.equal(locks(hass), "sensor.fcq_car1_doorlock");
 });
 
 test("every referenced entity exists", () => {

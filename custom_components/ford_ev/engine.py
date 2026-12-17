@@ -6,6 +6,7 @@ them to Home Assistant state changes and timers, persists the result, and signal
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 from collections.abc import Callable
@@ -46,6 +47,7 @@ from .const import (
     merged_config,
 )
 from .discovery import FcqVehicle
+from .fcq_locks import door_lock, fcq_coordinator
 from .periods import PERIODS, period_start, roll_periods, seed_long_periods, set_distance_start
 from .places import Places
 from .pricing import SOLAR_WINDOW_MAX_S, PricingMixin
@@ -170,6 +172,11 @@ class FordEvEngine(PricingMixin):
         self.forecast_tomorrow_c: float | None = None
         self._loaded = False
         self._fcq_listeners: list[Callable[[str, str | None, State], None]] = []
+        # The lock state worked out from FCQ's data, which replaces FCQ's lock sensor once found,
+        # and the FCQ coordinator followed for it.
+        self._lock: State | None = None
+        self._lock_coordinator: Any = None
+        self._lock_unsub: CALLBACK_TYPE | None = None
         # Time and power of the last solar change; the surplus added up is in the state.
         self._solar_last_ts = 0.0
         self._solar_kw = 0.0
@@ -223,6 +230,7 @@ class FordEvEngine(PricingMixin):
             st = self.hass.states.get(entity_id)
             if _valid(st):
                 self._last_valid[key] = st.state  # type: ignore[union-attr]
+        self._sync_lock()
         self._solar_resume(dt_util.utcnow().timestamp())
         self._init_baselines()
         self._record_prices()
@@ -389,6 +397,7 @@ class FordEvEngine(PricingMixin):
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+        self._follow_lock_coordinator(None)
         self._cancel_session_end_timer()
         for timer in (self._trip_end_timer, self._calibration_timer):
             if timer is not None:
@@ -413,6 +422,8 @@ class FordEvEngine(PricingMixin):
 
     def fcq_state(self, key: str) -> State | None:
         """Current state of an FCQ key, if the vehicle has it."""
+        if key == "doorlock" and self._lock is not None:
+            return self._lock
         entity_id = self.vehicle.entities.get(key)
         return self.hass.states.get(entity_id) if entity_id else None
 
@@ -672,6 +683,42 @@ class FordEvEngine(PricingMixin):
         new_state = event.data["new_state"]
         if key is None or new_state is None:
             return
+        # Once the lock state comes from FCQ's data, its lock sensor is not followed.
+        if key != "doorlock" or self._lock is None:
+            self._dispatch_fcq(key, new_state)
+        # FCQ may have been loaded or reloaded since the last look at its coordinator.
+        self._sync_lock()
+
+    @callback
+    def _sync_lock(self) -> None:
+        """Follow FCQ's coordinator and pass on a change of the lock state found in its data."""
+        coordinator = fcq_coordinator(self.hass, self.vehicle.device_id)
+        if coordinator is None:
+            return
+        if coordinator is not self._lock_coordinator:
+            self._follow_lock_coordinator(coordinator)
+        found = door_lock(getattr(coordinator, "data", None))
+        if found is None:
+            return
+        state, attrs = found
+        if self._lock is not None and self._lock.state == state and dict(self._lock.attributes) == attrs:
+            return
+        entity_id = self.vehicle.entities.get("doorlock") or f"sensor.{DOMAIN}_{self.vehicle.vin.lower()}_doorlock"
+        self._lock = State(entity_id, state, attrs)
+        self._dispatch_fcq("doorlock", self._lock)
+
+    def _follow_lock_coordinator(self, coordinator: Any) -> None:
+        if self._lock_unsub is not None:
+            # The listener of a coordinator FCQ has shut down may be gone already.
+            with contextlib.suppress(KeyError, ValueError):
+                self._lock_unsub()
+            self._lock_unsub = None
+        self._lock_coordinator = coordinator
+        if coordinator is not None:
+            self._lock_unsub = coordinator.async_add_listener(self._sync_lock)
+
+    @callback
+    def _dispatch_fcq(self, key: str, new_state: State) -> None:
         prev = self._last_valid.get(key)
         if _valid(new_state):
             self._last_valid[key] = new_state.state

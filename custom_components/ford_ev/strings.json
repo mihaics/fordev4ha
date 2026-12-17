@@ -215,6 +215,14 @@
       "charge_end": {
         "name": "Charging ends"
       },
+      "door_lock": {
+        "name": "Locks",
+        "state": {
+          "locked": "Locked",
+          "partly_locked": "Partly locked",
+          "unlocked": "Unlocked"
+        }
+      },
       "data_age": {
         "name": "Data age"
       },
