@@ -103,6 +103,8 @@ EFFICIENCY_BOUNDS_PCT = (75.0, 105.0)
 # The car's entities change together, one poll apart: a counter step this soon before the plug
 # status is in the same update.
 SAME_UPDATE_S = 5.0
+# Keys of a trip record that are bookkeeping, not part of what the trip_finished event reports.
+_INTERNAL_TRIP_KEYS = ("end_ts", "bin", "speed_bin", "refresh")
 # "Unsupported" is a transient FCQ value; it must not overwrite the last real value.
 _INVALID = (STATE_UNKNOWN, STATE_UNAVAILABLE, "Unsupported")
 # What the car's charging status says while it charges.
@@ -192,6 +194,8 @@ class FordEvEngine(PricingMixin):
         # Times of the car's last two updates (its refresh time changes with each).
         self._refresh_last: float | None = None
         self._refresh_prev: float | None = None
+        # The car's own refresh time of the update before its last one.
+        self._refresh_before: str | None = None
         # Amounts owed by the counter step being booked, while no session is open.
         self._owed_now: list[tuple[str, dict[str, float]]] | None = None
         # Window over which the charging power is measured: its start and the energy since.
@@ -774,6 +778,7 @@ class FordEvEngine(PricingMixin):
         elif key == "lastrefresh":
             # Each update of the car: the one before this one bounds when a charge can have begun.
             self._refresh_prev, self._refresh_last = self._refresh_last, dt_util.utcnow().timestamp()
+            self._refresh_before = prev
         elif key == "evccstatus" and _valid(new_state):
             self._on_evcc(prev, new_state.state)
         elif key == "ignitionstatus" and _valid(new_state):
@@ -986,23 +991,35 @@ class FordEvEngine(PricingMixin):
         return "parked"
 
     def _late_target(self) -> tuple[str, dict[str, Any]] | None:
-        """The trip a reading after its close still belongs to: within TRIP_LATE_ENERGY_S of its end."""
+        """The trip a reading after its close still belongs to: within TRIP_LATE_ENERGY_S of its end,
+        or in the car's first update since."""
         st = self.state
         last = st.last_trip
         now_ts = dt_util.utcnow().timestamp()
         provisional = st.provisional_trip
         if (
             provisional is not None
-            and now_ts - provisional["end_ts"] <= TRIP_LATE_ENERGY_S
+            and (now_ts - provisional["end_ts"] <= TRIP_LATE_ENERGY_S or self._first_update(provisional))
             and (not last or provisional["end_ts"] > float(last.get("end_ts") or 0.0))
         ):
             if provisional.get("downtime") and last and now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S:
                 # A restart just after a trip: what the car reports now is still that trip's.
                 return "trip", last
             return "provisional", provisional
-        if last and now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S:
+        if last and (now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S or self._first_update(last)):
             return "trip", last
         return None
+
+    def _first_update(self, record: dict[str, Any]) -> bool:
+        """The reading comes with the car's first update since the record closed, however late.
+
+        The car can go to sleep with a trip's last readings unsent and send them when it wakes.
+        The record keeps the car's refresh time at its close; a restart record has none.
+        """
+        refresh = record.get("refresh")
+        if refresh is None or self._refresh_before != refresh or self._refresh_last is None:
+            return False
+        return dt_util.utcnow().timestamp() - self._refresh_last <= SAME_UPDATE_S
 
     def _amend_trip_energy(self, last: dict[str, Any], kwh: float, cost: float) -> None:
         """Energy reported after the trip was logged (negative for regeneration): add it to the trip."""
@@ -1162,7 +1179,7 @@ class FordEvEngine(PricingMixin):
             self.capacity_kwh,
         )
         self._log_trip(before, p["odo"], odometer, p["end_ts"], p["end_temp"], kwh, cost,
-                       p["start_pos"], p["start_soc"], p["via"], end_soc, end_pos)
+                       p["start_pos"], p["start_soc"], p["via"], end_soc, end_pos, p.get("refresh"))
         self._move_pending("prov", self._trip_holder(st.last_trip or {}) if kwh is not None else "parked", 1.0)
         self.notify_listeners()
 
@@ -2301,6 +2318,8 @@ class FordEvEngine(PricingMixin):
         st.trip_start_pos = st.trip_start_soc = None
         st.trip_via = []
         end_pos, soc_end = position_of(self.fcq_state("tracker")), self.current_soc()
+        # The car's last update the trip was closed with: readings in its next one are still the trip's.
+        refresh = self._last_valid.get("lastrefresh")
         if km is None or km < MIN_TRIP_KM:
             if kwh:
                 # Ignition on without driving, for example to warm the cabin.
@@ -2331,6 +2350,7 @@ class FordEvEngine(PricingMixin):
                     "end_soc": soc_end,
                     "setpoint": st.settings.climate_setpoint,
                     "climate_on": st.settings.climate_on,
+                    "refresh": refresh,
                 }
             return
         # Regeneration of this drive the credit still holds (a later drop within the drive did not
@@ -2344,7 +2364,7 @@ class FordEvEngine(PricingMixin):
             st.regen_kwh += own
             st.regen_cost += value
         self._log_trip(before, before.odo_accounted, odometer, end_ts, end_temp, kwh, cost,
-                       start_pos, start_soc, via, soc_end, end_pos)
+                       start_pos, start_soc, via, soc_end, end_pos, refresh)
         self._move_pending("open", self._trip_holder(st.last_trip or {}), 1.0)
 
     def _log_trip(
@@ -2361,8 +2381,12 @@ class FordEvEngine(PricingMixin):
         via: list[Any],
         soc_end: float | None,
         end_pos: Position | None,
+        refresh: str | None,
     ) -> None:
-        """Record a finished trip: bands, statistics, the last trip, the log and its event."""
+        """Record a finished trip: bands, statistics, the last trip, the log and its event.
+
+        refresh: the car's refresh time at the close (see _first_update).
+        """
         st = self.state
         km = odometer - (odo_start if odo_start is not None else odometer)
         start_ts = before.trip_start_ts
@@ -2410,6 +2434,7 @@ class FordEvEngine(PricingMixin):
             "cost": cost,
             "bin": band,
             "speed_bin": speed_band,
+            "refresh": refresh,
         }
         self._finish_trip_record(record)
         st.last_trip = record
@@ -2434,7 +2459,7 @@ class FordEvEngine(PricingMixin):
             )
         )
         st.log_amend_end = st.odo_amend_end = end_ts
-        self.emit("report", "trip_finished", {k: v for k, v in record.items() if k not in ("end_ts", "bin", "speed_bin")})
+        self.emit("report", "trip_finished", {k: v for k, v in record.items() if k not in _INTERNAL_TRIP_KEYS})
 
     def _finish_trip_record(self, record: dict[str, Any]) -> None:
         """Derived figures and the text of a trip record; again when energy arrives late."""
