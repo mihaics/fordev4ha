@@ -979,6 +979,10 @@ class FordEvEngine(PricingMixin):
             provisional["late_kwh"] += used
             provisional["late_cost"] += cost
             provisional["booked"] = True
+            # Booked as parked today: if the drive becomes a trip, taken back from today.
+            day = dt_util.now().date().isoformat()
+            late_days = provisional.setdefault("late_days", {})
+            late_days[day] = late_days.get(day, 0.0) + used
             return "prov"
         if target is not None:
             if target[1].get("kwh") is None:
@@ -990,23 +994,25 @@ class FordEvEngine(PricingMixin):
         self._take_parked(used)
         return "parked"
 
-    def _late_target(self) -> tuple[str, dict[str, Any]] | None:
+    def _late_target(self, first_update: bool = True) -> tuple[str, dict[str, Any]] | None:
         """The trip a reading after its close still belongs to: within TRIP_LATE_ENERGY_S of its end,
-        or in the car's first update since."""
+        or, with first_update, in the car's first update since."""
         st = self.state
         last = st.last_trip
         now_ts = dt_util.utcnow().timestamp()
         provisional = st.provisional_trip
         if (
             provisional is not None
-            and (now_ts - provisional["end_ts"] <= TRIP_LATE_ENERGY_S or self._first_update(provisional))
+            and (now_ts - provisional["end_ts"] <= TRIP_LATE_ENERGY_S or (first_update and self._first_update(provisional)))
             and (not last or provisional["end_ts"] > float(last.get("end_ts") or 0.0))
         ):
             if provisional.get("downtime") and last and now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S:
                 # A restart just after a trip: what the car reports now is still that trip's.
                 return "trip", last
             return "provisional", provisional
-        if last and (now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S or self._first_update(last)):
+        if last and (
+            now_ts - float(last.get("end_ts") or 0.0) <= TRIP_LATE_ENERGY_S or (first_update and self._first_update(last))
+        ):
             return "trip", last
         return None
 
@@ -1068,7 +1074,9 @@ class FordEvEngine(PricingMixin):
         downtime = st.provisional_trip is not None and st.provisional_trip.get("downtime")
         if (ignition != "OFF" and not (ignition is None and downtime)) or st.pending_trip_end_ts is not None:
             return
-        target = self._late_target()
+        # Not in the car's first update after a long sleep: a rise then is more likely a charge,
+        # whose plug status comes later in the same update.
+        target = self._late_target(first_update=False)
         if target is not None and target[0] == "provisional":
             # Regeneration of the drive closed without distance, reported late: taken off it if it
             # becomes a trip. After a restart: the car was driven (downhill) or charged meanwhile.
@@ -1142,12 +1150,10 @@ class FordEvEngine(PricingMixin):
                 self._unpark(p["late_kwh"], p["late_cost"])
             kwh = None if p.get("kwh") is None and not p["late_kwh"] else (p.get("kwh") or 0.0) + p["late_kwh"]
             cost = None if p.get("cost") is None and not p["late_kwh"] else (p.get("cost") or 0.0) + p["late_cost"]
-            # Booked as parked when the drive closed: taken back there, not in a period begun since.
-            booked_kwh = (p.get("kwh") or 0.0) + p["late_kwh"]
-            booked_cost = (p.get("cost") or 0.0) + p["late_cost"] if p.get("kwh") else p["late_cost"]
-            if booked_kwh:
-                booked_day = dt_util.as_local(dt_util.utc_from_timestamp(p["end_ts"])).date()
-                self._shift_periods(booked_day, {"parked_energy": -booked_kwh, "parked_cost": -booked_cost})
+            # Booked as parked when the drive closed, and later on the day each part was reported:
+            # taken back there, not in a period begun since.
+            for day, (booked_kwh, booked_cost) in self._provisional_booked_days(p).items():
+                self._shift_periods(day, {"parked_energy": -booked_kwh, "parked_cost": -booked_cost})
             # Costs of its energy priced late, booked as parked on the day the price came: taken back there.
             for day, late in priced_late.items():
                 st.parked_cost -= late
@@ -1182,6 +1188,30 @@ class FordEvEngine(PricingMixin):
                        p["start_pos"], p["start_soc"], p["via"], end_soc, end_pos, p.get("refresh"))
         self._move_pending("prov", self._trip_holder(st.last_trip or {}) if kwh is not None else "parked", 1.0)
         self.notify_listeners()
+
+    @staticmethod
+    def _provisional_booked_days(p: dict[str, Any]) -> dict[date, tuple[float, float]]:
+        """kWh and cost a drive closed without distance has booked as parked, by the day booked.
+
+        Late energy is split by the days in late_days; its cost in the same shares, so a price set
+        since is followed. Late energy a record from before 0.7.8 kept no day for came within
+        TRIP_LATE_ENERGY_S of the end: its day is the end's.
+        """
+        end_day = dt_util.as_local(dt_util.utc_from_timestamp(p["end_ts"])).date()
+        booked: dict[date, list[float]] = {}
+        if p.get("kwh"):
+            booked[end_day] = [p["kwh"], p.get("cost") or 0.0]
+        late = p["late_kwh"]
+        if late:
+            days = {date.fromisoformat(day): kwh for day, kwh in (p.get("late_days") or {}).items()}
+            rest = late - sum(days.values())
+            if rest > 1e-9:
+                days[end_day] = days.get(end_day, 0.0) + rest
+            for day, kwh in days.items():
+                entry = booked.setdefault(day, [0.0, 0.0])
+                entry[0] += kwh
+                entry[1] += p["late_cost"] * kwh / late
+        return {day: (kwh, cost) for day, (kwh, cost) in booked.items() if kwh}
 
     def _amend_trip_distance(self, odometer: float) -> None:
         """Distance the odometer reports after the last trip closed, before the car is on again: the trip's.
