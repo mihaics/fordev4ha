@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   adjacentWithTrips,
+  belowStep,
   csvFileName,
   dayKey,
   findTripVehicles,
@@ -13,6 +14,7 @@ import {
   periodRange,
   placeLabel,
   showsAddress,
+  stepBound,
   styleUrl,
   toCsv,
   tripsGeoJson,
@@ -203,4 +205,19 @@ test("trips fetched for one period are told apart from the next one's, and their
   assert.equal(csvFileName("month", may), "trips-2026-05-01-month.csv");
   assert.equal(csvFileName("week", may, 1), "trips-2026-05-18-week.csv");
   assert.equal(csvFileName("all", may), "trips-all-all.csv");
+});
+
+test("trips below one point of state of charge", () => {
+  assert.equal(belowStep(0, 0.58), true);
+  assert.equal(belowStep(1e-12, 0.58), true);
+  assert.equal(belowStep(0.58, 0.58), false);
+  assert.equal(belowStep(-0.58, 0.58), false); // downhill: a measured value
+  assert.equal(belowStep(null, 0.58), false);
+  assert.equal(belowStep(undefined, 0.58), false);
+  // An older integration sends no step: trips show as before.
+  assert.equal(belowStep(0, null), false);
+  assert.equal(belowStep(0, undefined), false);
+  assert.equal(stepBound(0.58), 0.6);
+  assert.equal(stepBound(0.6), 0.6);
+  assert.equal(stepBound(0.77), 0.8);
 });

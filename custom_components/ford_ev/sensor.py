@@ -368,7 +368,7 @@ def _last_trip(engine: FordEvEngine) -> str | None:
 def _last_trip_attrs(engine: FordEvEngine) -> dict[str, Any]:
     last = engine.state.last_trip or {}
     out = {k: v for k, v in last.items() if k not in ("end_ts", "bin", "speed_bin", "summary")}
-    for key, digits in (("kwh", 2), ("cost", 2)):
+    for key, digits in (("kwh", 2), ("cost", 2), ("kwh_max", 2), ("cost_max", 2)):
         if out.get(key) is not None:
             out[key] = round(out[key], digits)
     return out

@@ -72,7 +72,7 @@ from .range_model import (
 )
 from .state import STORAGE_VERSION, ChargingSession, EngineState
 from .trip_log import LATE_POSITION_S, Position, TripLog, build_record, position_of
-from .trips import TRIP_LOG_SIZE, add_to, add_to_bin, bin_key, speed_key
+from .trips import TRIP_LOG_SIZE, add_to, add_to_bin, below_soc_step, bin_key, speed_key, step_bound
 from .units import state_celsius, state_km, state_soc, to_celsius, weather_celsius
 
 _LOGGER = logging.getLogger(__name__)
@@ -205,6 +205,23 @@ class FordEvEngine(PricingMixin):
         """Usable battery capacity."""
         return float(self.config[CONF_BATTERY_KWH])
 
+    @property
+    def soc_step_kwh(self) -> float:
+        """kWh of one point of state of charge: the car reports whole percent."""
+        return self.capacity_kwh / 100
+
+    def soc_step_cost(self) -> float | None:
+        """What one point of state of charge costs at the battery's price, rounded up to the cent.
+
+        None while the battery has no price, or a price of zero or less: no upper bound then.
+        """
+        if self.state.battery_value is None:
+            return None
+        price = self.battery_price()
+        if price is None or price <= 0:
+            return None
+        return math.ceil(round(self.soc_step_kwh * price * 100, 6)) / 100
+
     async def async_load(self) -> None:
         """Load persisted state. Entities read it, so this runs before they are added."""
         data = await self._store.async_load()
@@ -250,6 +267,9 @@ class FordEvEngine(PricingMixin):
         self._ensure_cost_seed()
         self._ensure_solar_savings()
         self._ensure_billed_home()
+        if self.state.last_trip and "end" in self.state.last_trip:
+            # Its text again, as this version writes it (a trip below one point of charge, for one).
+            self._finish_trip_record(self.state.last_trip)
         if self.first_start:
             self._seed_model()
         elif self.state.model.cycle_deficit is None and self.state.model.model_energy is not None:
@@ -2419,20 +2439,32 @@ class FordEvEngine(PricingMixin):
     def _finish_trip_record(self, record: dict[str, Any]) -> None:
         """Derived figures and the text of a trip record; again when energy arrives late."""
         km, kwh, cost = record["km"], record.get("kwh"), record.get("cost")
-        enough = km >= MIN_TRIP_CONSUMPTION_KM
+        # Below one point of state of charge the energy is only known to be less than that point.
+        below = below_soc_step(kwh, self.soc_step_kwh)
+        if below:
+            record["kwh_max"] = self.soc_step_kwh
+            record["cost_max"] = self.soc_step_cost()
+        else:
+            record.pop("kwh_max", None)
+            record.pop("cost_max", None)
+        enough = km >= MIN_TRIP_CONSUMPTION_KM and not below
         record["kwh100"] = round(kwh / km * 100, 1) if kwh is not None and enough else None
         record["cost100"] = round(cost / km * 100, 2) if cost is not None and enough else None
         end = dt_util.parse_datetime(record["end"])
         start = dt_util.parse_datetime(record["start"]) if record.get("start") else None
         when = f"{start:%d.%m %H:%M}-{end:%H:%M}" if start and end else f"{end:%d.%m %H:%M}" if end else ""
         summary = f"{when}, {km:.0f} km"
-        if kwh is not None:
+        if below:
+            summary += f", < {step_bound(record['kwh_max']):.1f} kWh"
+        elif kwh is not None:
             summary += f", {kwh:.1f} kWh"
             if record["kwh100"] is not None:
                 summary += f" ({record['kwh100']:.1f} kWh/100 km)"
         if record.get("temperature") is not None:
             summary += f", {record['temperature']:.0f} °C"
-        if cost is not None and self.state.battery_value is not None:
+        if below and record["cost_max"] is not None:
+            summary += f", < {record['cost_max']:.2f} {self.hass.config.currency}"
+        elif cost is not None and self.state.battery_value is not None:
             summary += f", {cost:.2f} {self.hass.config.currency}"
         record["summary"] = summary
 

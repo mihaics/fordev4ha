@@ -194,6 +194,17 @@ export function tripsGeoJson(trips, selected, label = () => "") {
 
 // ------------------------------------------------------------------ figures
 
+// A trip's energy is below one point of state of charge (kWh step): the car reports whole percent, so
+// such a trip is only known to use less than that point. Without a step (an older integration), false.
+export function belowStep(kwh, step) {
+  return kwh != null && step != null && step > 0 && Math.abs(kwh) < step / 2;
+}
+
+// One point of state of charge in kWh, rounded up to 0.1 so it stays an upper bound.
+export function stepBound(step) {
+  return Math.ceil(Math.round(step * 1e7) / 1e6) / 10;
+}
+
 // Sums over the trips. Energy and cost only over the trips that have them, with how many those are.
 // Driving time from each trip's start and end, rounded once: a trip's whole minutes are rounded down.
 export function totals(trips) {
@@ -358,6 +369,9 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       this._anchor = startOfDay(new Date());
       this._filter = "";
       this._trips = [];
+      // One point of state of charge in kWh and what it costs, as the integration sent them.
+      this._step = null;
+      this._stepCost = null;
       // The period the trips were fetched for (periodKey) and their CSV file name: until the trips of
       // the period shown arrive, none are shown or exported.
       this._tripsPeriod = null;
@@ -498,6 +512,8 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       if (request !== this._request) return; // a newer period was asked for meanwhile
       const shown = this._tripsPeriod;
       this._trips = result.trips;
+      this._step = result.kwh_step ?? null;
+      this._stepCost = result.kwh_step_cost ?? null;
       this._tripsPeriod = period;
       this._tripsFile = file;
       this._error = null;
@@ -773,11 +789,19 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       const route = `${escapeHtml(placeLabel(t.from, zones, t.from_addr))} → ${escapeHtml(placeLabel(t.to, zones, t.to_addr))}`;
       const stats = [this._dist(t.km)];
       if (t.min != null) stats.push(this._duration(t.min));
-      if (t.kwh != null) {
-        stats.push(`${this._num(t.kwh, 1)} kWh`);
-        if (t.km >= 5) stats.push(this._per100(t.kwh, t.km));
+      const below = belowStep(t.kwh, this._step);
+      if (below) {
+        stats.push(`< ${this._num(stepBound(this._step), 1)} kWh`);
+        // No upper bound without a positive battery price: the cost as measured, as for other trips.
+        if (this._stepCost != null) stats.push(`< ${this._money(this._stepCost)}`);
+        else if (t.cost != null) stats.push(`${t.backfill ? "~" : ""}${this._money(t.cost)}`);
+      } else {
+        if (t.kwh != null) {
+          stats.push(`${this._num(t.kwh, 1)} kWh`);
+          if (t.km >= 5) stats.push(this._per100(t.kwh, t.km));
+        }
+        if (t.cost != null) stats.push(`${t.backfill ? "~" : ""}${this._money(t.cost)}`);
       }
-      if (t.cost != null) stats.push(`${t.backfill ? "~" : ""}${this._money(t.cost)}`);
       if (t.temp != null) stats.push(`${this._num(t.temp, 0)} °C`);
       const selected = t.id === this._selected;
       return `<div class="trip${selected ? " sel" : ""}" data-id="${t.id}">
@@ -806,7 +830,10 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       lines.push(end("End", END_COLOR, t.end, t.to, t.to_addr, t.soc_end, t.odo_end));
       const more = [];
       if (t.speed != null) more.push(`average ${this._num(this._unit() === "mi" ? t.speed / KM_PER_MI : t.speed, 0)} ${this._unit()}/h`);
-      if (t.pred != null) more.push(`range model ${this._num(t.pred, 1)} kWh${t.kwh != null ? `, measured ${this._num(t.kwh, 1)} kWh` : ""}`);
+      if (t.pred != null) {
+        const measured = belowStep(t.kwh, this._step) ? `< ${this._num(stepBound(this._step), 1)}` : t.kwh != null ? this._num(t.kwh, 1) : null;
+        more.push(`range model ${this._num(t.pred, 1)} kWh${measured != null ? `, measured ${measured} kWh` : ""}`);
+      }
       if (more.length) lines.push(`<div>${escapeHtml(more.join(" · "))}</div>`);
       if (t.from && t.to) {
         lines.push(`<div>Route between start and end: ${link(osmRoute(t.from, t.to), "OpenStreetMap")} ${link(googleRoute(t.from, t.to), "Google Maps")}

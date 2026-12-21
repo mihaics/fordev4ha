@@ -17,6 +17,19 @@ MIN_TOTAL_KM = 10.0
 Bins = dict[str, dict[str, float]]
 
 
+def below_soc_step(kwh: float | None, step_kwh: float) -> bool:
+    """A trip's energy is below one point of state of charge: the car's whole-percent level did not move.
+
+    Trip energy is always a whole number of points, so this is a zero that float sums may blur.
+    """
+    return kwh is not None and step_kwh > 0 and abs(kwh) < step_kwh / 2
+
+
+def step_bound(step_kwh: float) -> float:
+    """One point of state of charge in kWh, rounded up to 0.1 so it stays an upper bound."""
+    return math.ceil(round(step_kwh * 10, 6)) / 10
+
+
 def bin_key(temp_c: float) -> str:
     """Lower bound of the temperature band, as the key used in storage."""
     return str(int(math.floor(temp_c / BIN_WIDTH_C) * BIN_WIDTH_C))

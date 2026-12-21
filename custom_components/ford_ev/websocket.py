@@ -63,7 +63,9 @@ def ws_trips(hass: HomeAssistant, connection: websocket_api.ActiveConnection, ms
         return
     log, places = engine.trip_log, engine.places
     trips = [places.annotate(r) for r in log.query(msg.get("start"), msg.get("end"))]
-    connection.send_result(msg["id"], {"trips": trips, "revision": log.revision})
+    # One point of state of charge: a trip below it shows the point as an upper bound.
+    step = {"kwh_step": engine.soc_step_kwh, "kwh_step_cost": engine.soc_step_cost()}
+    connection.send_result(msg["id"], {"trips": trips, "revision": log.revision, **step})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "ford_ev/trip_index", vol.Required("device_id"): str})
