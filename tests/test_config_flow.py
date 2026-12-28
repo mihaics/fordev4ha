@@ -7,7 +7,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 
 from custom_components.ford_ev.const import DOMAIN
 
-from .conftest import VIN
+from .conftest import VIN, async_setup_ford_ev
 
 SETUP = "custom_components.ford_ev.async_setup_entry"
 
@@ -142,3 +142,10 @@ async def test_options_flow_saves_cost_settings(hass, fcq):
     assert (entry.options["ac_loss_pct"], entry.options["dc_loss_pct"]) == (9, 4.5)
     # A cleared optional field is stored as None, not kept from before.
     assert entry.options["solar_price_fixed"] is None
+
+
+async def test_options_form_names_the_public_geocoding_server(hass, fcq):
+    """The address is a placeholder: hassfest refuses URLs in the texts."""
+    entry = await async_setup_ford_ev(hass, fcq)
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    assert form["description_placeholders"] == {"geocode_server": "https://nominatim.openstreetmap.org"}

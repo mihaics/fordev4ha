@@ -45,6 +45,7 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_WEEKLY_DAY,
     CONF_WEEKLY_TIME,
+    DEFAULT_GEOCODE_URL,
     DOMAIN,
     FCQ_URL,
     WEEKDAYS,
@@ -263,4 +264,9 @@ class FordEvOptionsFlow(OptionsFlowWithReload):
                 **_temperature_fields(current),
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"geocode_server": DEFAULT_GEOCODE_URL},
+        )

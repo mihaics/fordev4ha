@@ -91,7 +91,7 @@
           "grid_co2_g_kwh": "Optional, in g per kWh, for the electricity you charge with.",
           "calibrate_at_target": "Also calibrate the range model when a charge reaches a charge target below 100 %, using the car's state of charge. Only for batteries whose state of charge is reliable below 100 %; leave off for LFP.",
           "reverse_geocode": "Looks up the street address of trip positions outside your zones on the address server below; positions in a zone keep the zone's name and are never sent. Each place is looked up once, at most one request a second (OpenStreetMap's server: one every 2 seconds, 200 a day).",
-          "geocode_url": "A server with the Nominatim API. Empty means OpenStreetMap's public server (https://nominatim.openstreetmap.org), used under its usage policy; or your own Nominatim."
+          "geocode_url": "A server with the Nominatim API. Empty means OpenStreetMap's public server ({geocode_server}), used under its usage policy; or your own Nominatim."
         }
       }
     },
