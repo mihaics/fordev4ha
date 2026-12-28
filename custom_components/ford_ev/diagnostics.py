@@ -18,6 +18,10 @@ TO_REDACT = {
     "device_id",
     "trip_start_pos",
     "trip_via",
+    # The same of a drive that is not a trip yet (provisional_trip).
+    "start_pos",
+    "via",
+    "end_pos",
     # A self-hosted server's address can name a home domain or hold a password.
     "geocode_url",
 }

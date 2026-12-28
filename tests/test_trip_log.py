@@ -253,6 +253,36 @@ async def test_diagnostics_leave_out_positions(hass, fcq, freezer, hass_client):
     assert diag["trip_log"] == {"trips": 1}
 
 
+async def test_diagnostics_leave_out_positions_of_a_drive_without_distance(hass, fcq, freezer, hass_client):
+    assert await async_setup_component(hass, "diagnostics", {})
+    entry = await setup_at(hass, fcq)
+    await fcq.set("ignitionstatus", "ON")
+    await fcq.set("tracker", "not_home", B)
+    # The odometer has not caught up when the drive ends: it is kept until a later reading.
+    await drive_to(hass, freezer, fcq, 10, "1000", C)
+    record = engine_of(entry).state.provisional_trip
+    assert (record["start_pos"], record["end_pos"]) == (PA, PC) and PB in record["via"]
+    diag = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+    text = json.dumps(diag)
+    for pos in (PA, PB, PC):
+        assert json.dumps(pos) not in text
+    assert diag["state"]["provisional_trip"]["start_pos"] == "**REDACTED**"
+    # Only the positions: the rest of the record is what a report needs.
+    assert diag["state"]["provisional_trip"]["odo"] == record["odo"]
+
+
+async def test_diagnostics_leave_out_the_position_kept_over_a_restart(hass, fcq, freezer, hass_client):
+    assert await async_setup_component(hass, "diagnostics", {})
+    entry = await setup_at(hass, fcq)
+    await drive_to(hass, freezer, fcq, 10, "1010", B)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    record = engine_of(entry).state.provisional_trip
+    assert record["downtime"] and record["start_pos"] == PB
+    diag = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+    assert json.dumps(PB) not in json.dumps(diag)
+
+
 # ---------------------------------------------------------------------- WebSocket API
 
 
