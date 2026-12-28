@@ -480,6 +480,28 @@
         }
       }
     },
+    "set_charge_cost": {
+      "name": "Set the cost of a public charge",
+      "description": "Sets what a public charge cost in total, for example from its receipt or invoice. The battery's value, the trips and parking that used its energy, and the charging cost of its day, week, month and year follow. It sets the total and never adds to it, so running it twice changes nothing. Name the charge by its identifier or its start.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Vehicle",
+          "description": "Required when more than one vehicle is set up."
+        },
+        "total": {
+          "name": "Total paid",
+          "description": "The whole amount paid for the charge, in Home Assistant's currency. 0 for a free charge."
+        },
+        "charge_id": {
+          "name": "Charge",
+          "description": "The charge's identifier: the charge_id attribute of the last charge sensor. It is empty for a charge whose cost cannot be set."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Instead of the identifier: when the charge started, to the minute, with its UTC offset, for example 2026-01-31T18:05:00+02:00."
+        }
+      }
+    },
     "set_period_odometer": {
       "name": "Set the odometer at the start of a period",
       "description": "Corrects the distance of the current day, week, month or year when it began before the integration was installed, for example with the odometer when the car was delivered. Only the distance changes: consumption and costs per 100 km stay on the km tracked since installation. Long-term statistics record the difference at the time of the correction.",

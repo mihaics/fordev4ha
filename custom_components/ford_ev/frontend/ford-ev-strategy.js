@@ -288,7 +288,8 @@ export function buildView(vehicle) {
       tile(o.co2_savings, "CO2 saved vs fuel"),
       costMarkdown(o) ? { type: "markdown", content: costMarkdown(o) } : null,
       costByTemperatureMarkdown(o) ? { type: "markdown", content: costByTemperatureMarkdown(o) } : null,
-      statistics("Charging cost per month", [
+      // The statistics keep a correction in the month it was entered, not in the charge's month.
+      statistics("Charging cost as recorded each month", [
         o.charging_cost_home ? { entity: o.charging_cost_home, name: "Home" } : null,
         o.charging_cost_public ? { entity: o.charging_cost_public, name: "Public" } : null,
       ], "change", "month", 365, "bar"),

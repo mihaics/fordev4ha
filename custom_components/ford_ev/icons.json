@@ -70,6 +70,7 @@
     }
   },
   "services": {
-    "add_charge": {"service": "mdi:ev-plug-type2"}
+    "add_charge": {"service": "mdi:ev-plug-type2"},
+    "set_charge_cost": {"service": "mdi:cash-edit"}
   }
 }

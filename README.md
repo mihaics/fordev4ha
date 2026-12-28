@@ -120,9 +120,22 @@ Each kWh the car reports is priced with the prices in effect while it was charge
 
 The result is an estimate: the car reports energy in 0.5 kWh steps, and a forecast sensor is not a meter. Use **Add a past charge** to correct it with an invoice amount.
 
+### Correcting the cost of a public charge
+
+The **Set the cost of a public charge** action (`ford_ev.set_charge_cost`) sets what a public charge really cost, for example from its receipt: tariffs differ between operators, chargers and payment plans, while the integration knows one public price. It takes the total paid (0 for a free charge) and the charge: its identifier, the `charge_id` attribute of the last charge sensor, or its start with a UTC offset. The battery's value and the trips and parking that used its energy follow, and so does the charging cost of the day, week, month and year it belongs to; the cost of driving and parking changes on the day of the correction. It sets the total, so running it twice changes nothing.
+
+```yaml
+action: ford_ev.set_charge_cost
+data:
+  charge_id: "1769875500"
+  total: 60
+```
+
+It works for closed public charges of the last 45 days (at most 30) that started with version 0.8.0 or later, while the battery had a value and the public price was known (or none is set). `charge_id` is empty for the others. Energy the car reports after the charge closed is not part of it.
+
 ### Adding past charges
 
-The **Add a past charge** action (`ford_ev.add_charge`) counts a charge the integration did not see, for example before it was installed. It takes the date, the energy as the car or its app reports it, home or public, and optionally the charging type, the solar share and the amount actually paid. The charge goes into the lifetime totals and into the week, month and year it belongs to; periods that started later do not change. The range model and the cost of driving are not affected. To correct the cost of a charge that is already counted, for example a public charge from its invoice, use energy 0 and the difference between the invoice and the cost booked for it (shown with the charging session; while the session lists energy as unpriced, its cost is not complete), negative when the invoice is lower.
+The **Add a past charge** action (`ford_ev.add_charge`) counts a charge the integration did not see, for example before it was installed. It takes the date, the energy as the car or its app reports it, home or public, and optionally the charging type, the solar share and the amount actually paid. The charge goes into the lifetime totals and into the week, month and year it belongs to; periods that started later do not change. The range model and the cost of driving are not affected. To correct the cost of a charge that is already counted and that **Set the cost of a public charge** does not take, use energy 0 and the difference between the invoice and the cost booked for it (shown with the charging session; while the session lists energy as unpriced, its cost is not complete), negative when the invoice is lower.
 
 ### Distance before installation
 
@@ -157,7 +170,7 @@ There is one view per vehicle, followed by its [trip log](#trip-log) view. The v
 - **Driving:** km per day, week, month and year; consumption; the last trip; trip statistics with consumption by average speed; energy used while parked; days of range; trends.
 - **Range estimate:** car vs model for range and state of charge; range at 100 % now and tomorrow; a table by temperature; calibration status.
 - **Charging:** energy and cost, charging power (while charging), charging efficiency, the number of sessions, the last session and the charging log.
-- **Costs:** cost per 100 km for the week, month, year and since the start; a table of the km tracked, charging cost, driving cost and cost per 100 km per period (a period that began before installation shows the day tracking started; the split between home and public charging is in the cost per 100 km sensors' attributes and the monthly charging cost chart); the model's cost per 100 km by temperature and price next to the consumption measured on trips; cost to charge to the target; savings; charging cost, driving cost and distance per month.
+- **Costs:** cost per 100 km for the week, month, year and since the start; a table of the km tracked, charging cost, driving cost and cost per 100 km per period (a period that began before installation shows the day tracking started; the split between home and public charging is in the cost per 100 km sensors' attributes and the monthly charging cost chart, which keeps a correction in the month it was entered); the model's cost per 100 km by temperature and price next to the consumption measured on trips; cost to charge to the target; savings; charging cost, driving cost and distance per month.
 - **Settings:** the settings and notification switches listed above.
 
 On a phone the sections are stacked in one column:

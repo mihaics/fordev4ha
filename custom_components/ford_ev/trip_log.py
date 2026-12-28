@@ -141,6 +141,8 @@ class TripLog:
         self._store: Store[dict[str, Any]] = Store(hass, TRIP_LOG_VERSION, f"{DOMAIN}.{entry_id}.trip_log")
         self.records: list[Record] = []
         self._ends: list[float] = []
+        # The engine's cost correction the rows include (EngineState.cost_revision).
+        self.cost_revision = 0
         # Changes on every change, also across restarts, so a page can tell its copy is stale.
         self.revision = dt_util.utcnow().timestamp()
         # Called on every change of the records (not when only the revision is bumped).
@@ -152,6 +154,7 @@ class TripLog:
         records = [dict(r) for r in data.get("trips") or [] if isinstance(r, dict) and isinstance(r.get("end"), int | float)]
         self.records = sorted(records, key=lambda r: r["end"])[-TRIP_LOG_MAX:]
         self._ends = [r["end"] for r in self.records]
+        self.cost_revision = int(data.get("cost_revision") or 0)
 
     def find(self, end_ts: float) -> Record | None:
         """The record whose trip ended within MATCH_S of end_ts."""
@@ -204,10 +207,19 @@ class TripLog:
 
     def changed(self) -> None:
         """Save soon and tell listeners and subscribers."""
-        self._store.async_delay_save(self._data, SAVE_DELAY_S)
         for listener in list(self._listeners):
             listener()
+        self.costs_changed()
+
+    def costs_changed(self) -> None:
+        """Save soon and tell subscribers: only costs changed, no place to look up."""
+        self._store.async_delay_save(self._data, SAVE_DELAY_S)
         self.notify()
+
+    def set_cost_revision(self, revision: int) -> None:
+        """The rows now include the engine's corrections up to revision."""
+        self.cost_revision = revision
+        self.costs_changed()
 
     def notify(self) -> None:
         """A new revision for subscribers (open cards reload), without a change of the records."""
@@ -220,7 +232,7 @@ class TripLog:
         return lambda: self._listeners.remove(listener) if listener in self._listeners else None
 
     def _data(self) -> dict[str, Any]:
-        return {"trips": self.records}
+        return {"trips": self.records, "cost_revision": self.cost_revision}
 
     async def async_flush(self) -> None:
         """Write now; replaces a pending delayed save."""

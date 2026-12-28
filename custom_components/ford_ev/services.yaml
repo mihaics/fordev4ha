@@ -57,6 +57,30 @@ add_charge:
           max: 10000
           step: 0.01
           mode: box
+set_charge_cost:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: ford_ev
+    total:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 10000
+          step: 0.01
+          mode: box
+    charge_id:
+      required: false
+      selector:
+        text:
+    start:
+      required: false
+      example: "2026-01-31T18:05:00+02:00"
+      selector:
+        text:
 set_period_odometer:
   fields:
     config_entry_id:

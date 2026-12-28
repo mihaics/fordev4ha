@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 from hypothesis import strategies as st
 
@@ -161,6 +161,14 @@ class PastCharge:
 
 
 @dataclass(frozen=True)
+class SetCost:
+    """Sets what a public charge cost: the one `back` charges ago, or all of them (None)."""
+
+    back: int | None
+    per_kwh: float  # of its billed energy
+
+
+@dataclass(frozen=True)
 class Wait:
     hours: int
 
@@ -186,12 +194,14 @@ def actions(
     max_step_minutes: int = 600,
     min_changes: int = 0,
     owed_restarts: bool = False,
+    set_costs: bool = False,
     size: int = 12,
 ) -> st.SearchStrategy[list[Any]]:
     """Random use, as charging sessions, drives and single actions, with other events within sessions
     and drives. clean: what Oracle can follow (fixed prices, no solar, no bad readings, restarts that
     change nothing). min_changes: changes within each charging step at least. owed_restarts: also a
-    charge at home, then a restart during which the price arrives, after some hours stopped."""
+    charge at home, then a restart during which the price arrives, after some hours stopped.
+    set_costs: also what a public charge really cost, set at any time after it."""
     changes = st.just(()) if clean else st.lists(CHANGE if min_changes == 0 else CHANGE_NO_TRACKER, min_size=min_changes, max_size=2).map(tuple)
     charge_step = st.builds(ChargeStep, minutes=st.integers(1, max_step_minutes), pct=st.integers(0, 30), changes=changes)
     drive_step = st.builds(
@@ -231,6 +241,8 @@ def actions(
                 ),
                 st.builds(OdometerReset, to_km=st.integers(0, 50)),
             ]
+        if set_costs:
+            events.append(st.builds(SetCost, back=st.integers(0, 2), per_kwh=st.sampled_from([0.0, 0.7, 2.0, 5.0])))
         if past_charges:
             events.append(
                 st.builds(
@@ -340,10 +352,12 @@ class Car:
         oracle: Oracle | None = None,
         restarts: bool = True,
         past_charges: bool = True,
+        set_costs: bool = True,
         split_steps: bool = False,
         start: str = "clean",
     ):
         self.hass, self.fcq, self.freezer = hass, fcq, freezer
+        self.set_costs = set_costs
         self.options = options
         self.start_at = start_at
         self.price_at_start = price_at_start
@@ -666,6 +680,17 @@ class Car:
         self.past_kwh += taken
         self.past_home_kwh += taken if a.home else 0.0
 
+    async def _setcost(self, a: SetCost) -> None:
+        if not self.set_costs:
+            return
+        closed = [c for c in self.engine.state.public_charges if c.get("end_ts") is not None]
+        for charge in closed if a.back is None else closed[: len(closed) - a.back][-1:]:
+            data = {"charge_id": charge["id"], "total": a.per_kwh * charge["public_kwh"]}
+            try:
+                await self.hass.services.async_call(DOMAIN, "set_charge_cost", data, blocking=True)
+            except ServiceValidationError:
+                pass  # expired meanwhile: as for a user
+
     async def _wait(self, a: Wait) -> None:
         await self.wait(a.hours * 3600)
 
@@ -692,8 +717,14 @@ def _near(a: float, b: float, rel: float = EPS) -> bool:
     return abs(a - b) <= rel * max(1.0, abs(a), abs(b))
 
 
-def check(engine, before: dict[str, Any] | None, money0: float | None) -> list[str]:
-    """Every rule the engine's state breaks now; before is the snapshot after the last action."""
+# What a lower cost of a public charge takes back, and only that.
+CORRECTED = ("cost", "cost_public", "driving_cost")
+
+
+def check(engine, before: dict[str, Any] | None, money0: float | None, corrected: bool = False) -> list[str]:
+    """Every rule the engine's state breaks now; before is the snapshot after the last action.
+    corrected: a public charge's cost was set in this run. The cost of driving changes on the day of the
+    correction, so its periods can go below zero and past a longer one's."""
     st_ = engine.state
     now = snapshot(engine)
     totals = now["totals"]
@@ -721,7 +752,7 @@ def check(engine, before: dict[str, Any] | None, money0: float | None) -> list[s
     if before is not None:
         for name in MONOTONE:
             a, b = before["totals"].get(name), totals.get(name)
-            if a is not None and b is not None and b < a - EPS:
+            if a is not None and b is not None and b < a - EPS and not (corrected and name in CORRECTED):
                 out.append(f"{name} went down: {a} -> {b}")
         for name in DISTANCE:
             a, b = before["totals"].get(name), totals.get(name)
@@ -730,6 +761,8 @@ def check(engine, before: dict[str, Any] | None, money0: float | None) -> list[s
     periods = now["periods"]
     chains = (("day", "week"), ("day", "month"), ("month", "year"), ("year", LIFETIME), ("week", LIFETIME))
     for counter in (*MONOTONE, *DISTANCE):
+        if corrected and counter == "driving_cost":
+            continue
         slack = ODOMETER_ROUNDING_KM if counter in DISTANCE else 0.0
         values = {p: periods[p][counter] for p in periods}
         for period, value in values.items():
@@ -796,6 +829,12 @@ def outcome(engine) -> dict[str, Any]:
         "solar_savings": st_.solar_savings,
         "past_cost": st_.past_cost,
         "past_charger_energy": st_.past_charger_energy,
+        "bands": sum(b.get("cost") or 0.0 for b in (*st_.temp_bins.values(), st_.trips_no_temp or {})),
+        "summary cost": None if st_.summary_totals is None else st_.cost - st_.summary_totals["cost"],
+        "summary cost_public": None if st_.summary_totals is None else st_.cost_public - st_.summary_totals["cost_public"],
+        "last session": (st_.last_session or {}).get("cost"),
+        "charges": {c["id"]: c["public_kwh"] for c in st_.public_charges},
+        "public kWh billed": st_.charger_energy - st_.charger_energy_home,
         "trips": [(r.get("km"), r.get("kwh"), r.get("cost"), r.get("start")) for r in engine.trip_log.records],
     }
 

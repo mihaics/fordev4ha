@@ -65,6 +65,9 @@ class ChargingSession:
     solar_profile: dict[str, list[float]] = field(default_factory=dict)
     solar_seconds: float = 0.0
     solar_at_start: float | None = None
+    # Its cost can be set later (public_charges). Decided when it opens, and only ever changed to
+    # False; a session opened before 0.8.0 cannot.
+    correctable: bool = False
 
 
 @dataclass
@@ -104,6 +107,14 @@ class EngineState:
     # for their price; for the solar savings, savings (known part) and savings_grid_kwh /
     # savings_solar_kwh waiting for the grid / solar price.
     unpriced: list[dict[str, Any]] = field(default_factory=list)
+    # Public charges whose cost can be set to what was paid, oldest first (see public_charges.py): id,
+    # session (its start_ts, None for energy counted just before one), end_ts and kwh once closed,
+    # public_kwh billed and money booked, both also per holder as in unpriced and per day (parts).
+    public_charges: list[dict[str, Any]] = field(default_factory=list)
+    # Corrections made so far, and the trip log rows they changed, with their new cost, until the
+    # stored log has them.
+    cost_revision: int = 0
+    trip_cost_fixes: list[dict[str, Any]] = field(default_factory=list)
     session: ChargingSession | None = None
     pending_session_end: dict[str, Any] | None = None
     # Estimated energy of the last closed session that the counter has not reported yet: a later
@@ -243,6 +254,10 @@ class EngineState:
         st.speed_bins = {str(k): dict(v) for k, v in (data.get("speed_bins") or {}).items()}
         st.trips = [dict(t) for t in data.get("trips") or []]
         st.unpriced = _unpriced(data.get("unpriced"))
+        st.public_charges = [
+            {**c, "parts": [dict(p) for p in c.get("parts") or []]} for c in data.get("public_charges") or []
+        ]
+        st.trip_cost_fixes = [dict(f) for f in data.get("trip_cost_fixes") or []]
         st.solar_profile = _solar_profile(data.get("solar_profile"), st.solar_kwh)
         if "capacity_estimate" not in data:
             st.capacity_estimate = (st.model.last_result or {}).get("capacity_estimate_kwh")

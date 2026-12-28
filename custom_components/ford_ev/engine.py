@@ -51,6 +51,7 @@ from .fcq_locks import door_lock, fcq_coordinator
 from .periods import PERIODS, period_start, roll_periods, seed_long_periods, set_distance_start
 from .places import Places
 from .pricing import SOLAR_WINDOW_MAX_S, PricingMixin
+from .public_charges import MONEY, PublicChargesMixin
 from .range_model import (
     FALLBACK_TEMP_C,
     MIN_TRIP_KM,
@@ -116,6 +117,8 @@ _CHARGING = ("IN_PROGRESS", "CHARGING")
 # holder and goes to the cost of driving only. They are signed: regeneration can take more from a
 # trip than it used. Entries stored before 0.6.18 have none until they owe more.
 _OWED_ENERGY = ("grid_kwh", "solar_kwh", "public_kwh")
+# Public charges whose cost can be set later keep the same amounts, and the money booked with them.
+_FOLLOWED = (*_OWED_ENERGY, MONEY)
 
 
 def _tracking(key: str) -> bool:
@@ -152,7 +155,7 @@ def _valid(state: State | None) -> bool:
     return state is not None and state.state not in _INVALID
 
 
-class FordEvEngine(PricingMixin):
+class FordEvEngine(PublicChargesMixin, PricingMixin):
     """Engine for one configured vehicle."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, vehicle: FcqVehicle) -> None:
@@ -234,6 +237,8 @@ class FordEvEngine(PricingMixin):
             self.state = EngineState.new()
         else:
             self.state = EngineState.from_dict(data)
+        # The step it was counted in is not kept over a restart: no session can take it now.
+        self._drop_public_charge(None)
         # Before anything can add a trip: recovering a trip after a restart does.
         await self.trip_log.async_load()
         await self.places.async_load()
@@ -258,6 +263,7 @@ class FordEvEngine(PricingMixin):
         # Before the first valuation, which prices the trips logged so far.
         # Trips the log does not have yet (an older version kept only the short list).
         self.trip_log.seed(self.state.trips)
+        self._complete_trip_costs()
         if self.state.trips_no_temp is None:
             # State from before 0.6.4: the trips without a temperature are in the log only.
             self.state.trips_no_temp = {"km": 0.0, "kwh": 0.0, "cost": 0.0}
@@ -893,11 +899,12 @@ class FordEvEngine(PricingMixin):
         self._move_pending("kept", holder, share)
 
     def _move_pending(self, src: str, dst: str, ratio: float) -> None:
-        """Hand ratio of what src holds of owed energy to dst ("" for no known holder), as its cost moves."""
+        """Hand ratio of what src holds of owed energy, and of followed public charges, to dst ("" for
+        no known holder), as its cost moves."""
         if not ratio:
             return
-        for entry in self.state.unpriced:
-            for key in _OWED_ENERGY:
+        for entry in (*self.state.unpriced, *self.state.public_charges):
+            for key in _FOLLOWED:
                 name = _holder_key(key, src)
                 amount = entry.get(name)
                 if not amount:
@@ -913,8 +920,8 @@ class FordEvEngine(PricingMixin):
         holds ratio of what the battery keeps, and the battery keeps it."""
         if not ratio:
             return
-        for entry in self.state.unpriced:
-            for key in _OWED_ENERGY:
+        for entry in (*self.state.unpriced, *self.state.public_charges):
+            for key in _FOLLOWED:
                 kept = entry.get(f"kept_{key}")
                 if not kept:
                     continue
@@ -1048,6 +1055,7 @@ class FordEvEngine(PricingMixin):
             logged["kwh"] = round(last["kwh"], 3)
             logged["cost"] = round(last["cost"], 4) if last.get("cost") is not None else None
             logged["soc_end"] = st.soc.last_soc
+            self._renote_trip_cost(logged)
             self.trip_log.changed()
 
     def _regen_value(self, kwh: float, trip_kwh: float | None, trip_cost: float | None) -> float:
@@ -1363,7 +1371,10 @@ class FordEvEngine(PricingMixin):
                     late = min(increment, st.late_estimate)
                     st.late_estimate -= late
                     increment -= late
+            # Only the newest step can still be a session's.
+            self._drop_public_charge(None)
             self._free_step = {
+                "counted": increment > 0,
                 "late": late,
                 "dc": dc,
                 "ts": now_ts,
@@ -1469,6 +1480,8 @@ class FordEvEngine(PricingMixin):
         since, until = window if window is not None else (None, None)
         if self._charging_at_home():
             st.charger_energy_home += kwh
+            if st.session is not None:
+                self._not_correctable(st.session)
             # What has a price is booked now, at that price; what waits for one is owed.
             owed: dict[str, float] = {}
 
@@ -1510,9 +1523,11 @@ class FordEvEngine(PricingMixin):
             public = self._window_price("public", since, until)
             priced = price_charge(kwh, self.loss_pct(dc), public or 0.0)
             cost = priced.cost
-            if public is None and self.public_price_waiting():
+            waiting = public is None and self.public_price_waiting()
+            if waiting:
                 self._owe("public", {"public_kwh": priced.billed_kwh})
             st.cost_public += cost
+            self._follow_public(priced.billed_kwh, cost, priced=not waiting)
         self._add_cost(cost)
 
     def _add_cost(self, cost: float) -> None:
@@ -1704,7 +1719,8 @@ class FordEvEngine(PricingMixin):
         logged = self.trip_log.find(end_ts)
         if logged is not None and logged.get("cost") is not None:
             logged["cost"] = round(logged["cost"] + cost, 4)
-            self.trip_log.changed()
+            self._renote_trip_cost(logged)
+            self.trip_log.costs_changed()
 
     @staticmethod
     def _drop_owed(entry: dict[str, Any], key: str) -> None:
@@ -1900,6 +1916,7 @@ class FordEvEngine(PricingMixin):
             _merge_profile(session.solar_profile, step.get("solar_profile") or {})
             session.solar_seconds += step.get("solar_s", 0.0)
         st.session = session
+        self._open_public_charge(session, step if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S else None)
         if step is not None and now_ts - step["ts"] <= SAME_UPDATE_S:
             for kind, amounts in step.get("owed") or []:
                 self._move_owed(kind, amounts, session.start_ts)
@@ -2100,6 +2117,8 @@ class FordEvEngine(PricingMixin):
             # Energy charged while a configured price had no value: its cost is not in "cost" yet.
             "unpriced_kwh": round(sum(self._owed_kwh(e) for e in st.unpriced if e.get("session") == session.start_ts), 3),
         }
+        # Names the charge for set_charge_cost; None when its cost cannot be set.
+        data["charge_id"] = self._close_public_charge(session, end_ts, kwh)
         data["summary"] = self._session_summary(data, with_cost=price is not None)
         if kwh > 0:
             st.sessions_count += 1

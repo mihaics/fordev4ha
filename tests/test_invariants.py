@@ -18,6 +18,8 @@ on the next run.
 - The twin tests run the same use twice, with one difference that must not change the outcome:
   restarts that change nothing, past charges (for the battery's value and the cost of driving),
   extra counter readings at a change within a charging step, values arriving just after install.
+- test_a_corrected_charge_ends_as_if_priced_right: public charges booked at one price, corrected at
+  random moments and last to another, against the same use booked at that other price.
 """
 
 import logging
@@ -31,17 +33,23 @@ if not os.environ.get("FORD_EV_INVARIANTS"):
 pytest.importorskip("hypothesis")
 
 import freezegun  # noqa: E402
-from hypothesis import HealthCheck, Phase, example, given, settings, strategies as st  # noqa: E402
+from hypothesis import HealthCheck, Phase, assume, example, given, settings, strategies as st  # noqa: E402
+
+from custom_components.ford_ev import public_charges  # noqa: E402
 
 from .invariant_harness import (  # noqa: E402
     PV,
     STARTS,
     Car,
     ChargeStep,
+    DriveStep,
     IgnitionOff,
+    IgnitionOn,
     Oracle,
+    Park,
     Plug,
     Restart,
+    SetCost,
     Unplug,
     actions,
     check,
@@ -51,6 +59,7 @@ from .invariant_harness import (  # noqa: E402
     local,
     outcome,
     Tracker,
+    Wait,
     snapshot,
 )
 
@@ -92,11 +101,13 @@ async def play(car: Car, steps, *, rules: bool = True, close: bool = False, orac
             assert not problems, f"after setup: {problems}"
         if close:
             steps = [*steps, IgnitionOff(), Unplug()]
+        corrected = False
         for index, step in enumerate(steps):
             await car.run(step)
+            corrected = corrected or isinstance(step, SetCost)
             if rules:
                 now = snapshot(car.engine)
-                problems = check(car.engine, before, money0) + check_truth(car.engine, car.truth) + car.problems
+                problems = check(car.engine, before, money0, corrected) + check_truth(car.engine, car.truth) + car.problems
                 assert not problems, f"after step {index} {step}: {problems}"
                 if money0 is None:
                     money0 = now["money"]
@@ -123,7 +134,7 @@ async def test_clean_use_matches_the_exact_totals(hass, fcq, freezer, steps, sta
 
 @SETTINGS
 @given(
-    steps=actions(),
+    steps=actions(set_costs=True),
     start_at=START,
     price_at_start=PRICE_AT_START,
     public=st.sampled_from([0.0, 0.5, 3.0]),
@@ -217,3 +228,50 @@ async def test_values_arriving_just_after_install_change_nothing(hass, fcq, free
     keys = ["total energy_used", "total energy_added", "total charger_energy", "total cost", "battery_value", "driving_cost", "parked_cost", "parked_energy", "trips"]
     problems = compare(a, b, keys)
     assert not problems, f"{late} at install, against every value there: {problems}"
+
+
+@SETTINGS
+@given(
+    # Bad readings and past charges are in the rules test; no price is missing, so nothing is owed.
+    # Each run begins with a public charge and some use of it: at random few runs have both.
+    first=st.tuples(
+        st.builds(Plug, home=st.just(False), dc=st.booleans(), pre_pct=st.integers(0, 5)),
+        st.builds(ChargeStep, minutes=st.integers(5, 300), pct=st.integers(5, 40)),
+        st.just(Unplug()),
+        st.one_of(st.builds(Park, hours=st.integers(1, 72), drop=st.integers(1, 5)), st.builds(SetCost, back=st.just(0), per_kwh=st.just(2.0))),
+        st.just(IgnitionOn()),
+        st.builds(DriveStep, minutes=st.integers(5, 180), km=st.integers(0, 120), drop=st.integers(1, 20)),
+        st.one_of(st.just(Wait(0)), st.builds(SetCost, back=st.just(0), per_kwh=st.just(0.7))),
+        st.builds(IgnitionOff, late_km=st.integers(0, 10), late_drop=st.integers(0, 3)),
+    ).map(list),
+    steps=actions(size=8, set_costs=True, past_charges=False, glitches=False),
+    start_at=START,
+    prices=st.sampled_from([(0.0, 4.0), (0.5, 1.0), (3.0, 0.0), (3.0, 1.0), (3.0, 4.0)]),
+    solar=st.booleans(),
+    losses=LOSSES,
+)
+async def test_a_corrected_charge_ends_as_if_priced_right(hass, fcq, freezer, first, steps, start_at, prices, solar, losses):
+    booked, really = prices
+    # A long run must not expire a charge before its last correction.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(public_charges, "KEEP_S", 10**10)
+        patch.setattr(public_charges, "KEEP_CHARGES", 10**6)
+        steps = [*first, *steps, IgnitionOff(), Unplug(), SetCost(back=None, per_kwh=really)]
+        a = await play(Car(hass, fcq, freezer, options(booked, losses, solar), start_at=start_at, price_at_start=0.25), steps, rules=False)
+        b = await play(
+            Car(hass, fcq, freezer, options(really, losses, solar), start_at=start_at, price_at_start=0.25, set_costs=False), steps, rules=False
+        )
+    # Every public kWh is in a charge that can be corrected (a position that arrives late can bill part
+    # of a session at home, and that session cannot be).
+    assume(a["public kWh billed"] < 1e-6 or a["charges"])
+    followed = sum(a["charges"].values())
+    ac, dc = (1 + loss / 100 for loss in losses)
+    assume(a["public kWh billed"] * ac <= followed + 1e-6 or a["public kWh billed"] * dc <= followed + 1e-6)
+    assume(a["charges"].keys() == b["charges"].keys())
+    # Of driving and parking only the totals: their cost changes on the day of the correction.
+    keys = [k for k in a if not k.endswith((" driving_cost", " parked_cost")) and k not in ("trips", "charges")]
+    problems = compare(a, b, keys)
+    trips = list(zip(a["trips"], b["trips"], strict=True))
+    # A row is rounded to four digits at each correction.
+    problems += [f"trip {p} != {q}" for p, q in trips if p[:2] != q[:2] or abs((p[2] or 0) - (q[2] or 0)) > 2e-3]
+    assert not problems, f"corrected, against priced right: {problems}"

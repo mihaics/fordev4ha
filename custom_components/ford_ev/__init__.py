@@ -33,6 +33,7 @@ PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.EVENT, Platform.NU
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 SERVICE_RESET_RANGE_MODEL = "reset_range_model"
 SERVICE_ADD_CHARGE = "add_charge"
+SERVICE_SET_CHARGE_COST = "set_charge_cost"
 SERVICE_SET_PERIOD_ODOMETER = "set_period_odometer"
 ATTR_CONFIG_ENTRY_ID = "config_entry_id"
 ATTR_DATE = "date"
@@ -41,6 +42,9 @@ ATTR_LOCATION = "location"
 ATTR_CHARGING_TYPE = "charging_type"
 ATTR_SOLAR_SHARE = "solar_share"
 ATTR_COST = "cost"
+ATTR_TOTAL = "total"
+ATTR_CHARGE_ID = "charge_id"
+ATTR_START = "start"
 ATTR_PERIOD = "period"
 ATTR_ODOMETER = "odometer"
 FRONTEND_DIR = Path(__file__).parent / "frontend"
@@ -110,6 +114,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         except ValueError as err:
             raise ServiceValidationError(str(err)) from err
 
+    async def set_charge_cost(call: ServiceCall) -> None:
+        engine = engine_for(call)
+        try:
+            await engine.async_set_charge_cost(
+                call.data[ATTR_TOTAL], charge_id=call.data.get(ATTR_CHARGE_ID), start=call.data.get(ATTR_START)
+            )
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+
     async def set_period_odometer(call: ServiceCall) -> None:
         engine = engine_for(call)
         # In the instance's unit system, like the odometer FordConnect Query shows.
@@ -139,6 +152,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Optional(ATTR_SOLAR_SHARE): vol.All(vol.Coerce(float), vol.Range(min=0, max=1)),
                 vol.Optional(ATTR_COST): vol.All(vol.Coerce(float), vol.Range(min=-10000, max=10000)),
             }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_CHARGE_COST,
+        set_charge_cost,
+        schema=vol.All(
+            vol.Schema(
+                {
+                    vol.Optional(ATTR_CONFIG_ENTRY_ID): cv.string,
+                    vol.Required(ATTR_TOTAL): vol.All(vol.Coerce(float), vol.Range(min=0, max=10000)),
+                    vol.Exclusive(ATTR_CHARGE_ID, "charge"): cv.string,
+                    vol.Exclusive(ATTR_START, "charge"): cv.datetime,
+                }
+            ),
+            cv.has_at_least_one_key(ATTR_CHARGE_ID, ATTR_START),
         ),
     )
     hass.services.async_register(
