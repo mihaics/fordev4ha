@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -132,6 +133,11 @@ def _attrs(state: State | None) -> dict[str, Any]:
     if state is None:
         return {}
     return {k: v for k, v in state.attributes.items() if k not in _IGNORED_ATTRS}
+
+
+def _part_name(key: str) -> str:
+    """A door or window by FCQ's name (frontRight), in words: front right."""
+    return re.sub(r"([A-Z])", r" \1", key).lower().replace("inner tailgate", "tailgate")
 
 
 class AlertManager:
@@ -438,9 +444,9 @@ def build_notification(event_type: str, data: dict[str, Any], currency: str) -> 
     if event_type == "open":
         message = f"Open for {data.get('delay_min')} min."
         if data.get("doors"):
-            message += f" Doors: {', '.join(data['doors'])}."
+            message += f" Doors: {', '.join(map(_part_name, data['doors']))}."
         if data.get("windows"):
-            message += f" Windows: {', '.join(data['windows'])}."
+            message += f" Windows: {', '.join(map(_part_name, data['windows']))}."
         elif data.get("window_open"):
             message += " Windows: open."
         return "Car open", message

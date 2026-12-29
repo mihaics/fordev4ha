@@ -94,17 +94,17 @@ async def test_open_lists_windows(hass, fcq, freezer):
     await fcq.set("windowposition", "Open", {"frontLeft": {"doubleRange": {"upperBound": 10}}, "rearLeft": {"doubleRange": {"upperBound": 0}}})
     await advance(hass, freezer, 601)
     assert titles(calls) == ["Car open"]
-    assert "frontLeft" in calls[0].data["message"]
-    assert "rearLeft" not in calls[0].data["message"]
+    assert calls[0].data["message"] == "Open for 10 min. Windows: front left."
 
 
 async def test_open_lists_doors(hass, fcq, freezer):
     calls = async_mock_service(hass, "notify", PHONE)
     await async_setup_ford_ev(hass, fcq, options=OPTS)
-    await fcq.set("doorstatus", "Open", {"rearRight": "AJAR"})
+    await fcq.set("doorstatus", "Open", {"rearRight": "AJAR", "innerTailgate": "OPEN", "hood": "OPEN"})
     await advance(hass, freezer, 601)
-    assert "rearRight" in calls[0].data["message"]
-    assert "frontLeft" not in calls[0].data["message"]
+    assert sorted(calls[0].data["message"].removeprefix("Open for 10 min. Doors: ").removesuffix(".").split(", ")) == [
+        "hood", "rear right", "tailgate"
+    ]
 
 
 async def test_warning_light_on_increase_only(hass, fcq):
@@ -288,7 +288,7 @@ def test_notification_texts_are_short():
     }
     expected = {
         "unlocked": ("Car unlocked", "Unlocked for 10 min, at home. Doors: frontLeft."),
-        "open": ("Car open", "Open for 10 min. Windows: rearLeft."),
+        "open": ("Car open", "Open for 10 min. Windows: rear left."),
         "plug_in_reminder": ("Plug-in reminder", "Battery 30%, 120 km, not plugged in."),
         "warning_light": ("Warning light", "1 active."),
         "data_stale": ("No data from car", "FordConnect Query unavailable for 2 h."),

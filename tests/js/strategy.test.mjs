@@ -82,6 +82,16 @@ test("charge end tile is shown only while charging", () => {
   assert.deepEqual(tile.visibility, [{ condition: "state", entity: "sensor.ford_ev_car_1_charging_state", state: "charging" }]);
 });
 
+test("what is open is named, only while something is open", () => {
+  const cards = (hass) => buildDashboard(hass, {}).views[0].sections[0].cards.filter((c) => c.type === "markdown");
+  const [doors, windows] = cards(fakeHass(1));
+  assert.deepEqual(doors.visibility, [{ condition: "state", entity: "sensor.fcq_car1_doorstatus", state: "Open" }]);
+  assert.deepEqual(windows.visibility, [{ condition: "state", entity: "sensor.fcq_car1_windowposition", state: "Open" }]);
+  assert.ok(doors.content.includes("Doors open") && doors.content.includes("sensor.fcq_car1_doorstatus"));
+  assert.ok(windows.content.includes("Windows open") && windows.content.includes("sensor.fcq_car1_windowposition"));
+  assert.equal(cards(fakeHass(1, { dropFcq: ["doorstatus", "windowposition"] })).length, 0);
+});
+
 test("locks tile shows our lock sensor, else FCQ's", () => {
   const locks = (hass) => buildDashboard(hass, {}).views[0].sections[0].cards.find((c) => c.name === "Locks").entity;
   assert.equal(locks(fakeHass(1)), "sensor.ford_ev_car_1_door_lock");

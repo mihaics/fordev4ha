@@ -78,6 +78,17 @@ export function reading(id, digits, unit = null) {
   return `{{ (states('${id}') | float | round(${digits})) ${text} if has_value('${id}') and states('${id}') | is_number else '-' }}`;
 }
 
+// Jinja: which doors or windows an FCQ sensor shows open, in words, by the rules of the open alert.
+export function openMarkdown(label, id) {
+  return `{% set ns = namespace(names=[]) %}{% for k, v in (states['${id}'].attributes if states['${id}'] else {}).items() if k not in ['friendly_name', 'icon', 'unit_of_measurement', 'device_class'] %}{% if (v is mapping and (v.get('doubleRange') or {}).get('upperBound') | float(0) > 0) or (v is string and v | upper not in ['CLOSED', 'INVALID', 'UNKNOWN', 'LOCKED']) %}{% set ns.names = ns.names + [k | regex_replace('([A-Z])', ' \\\\1') | lower | replace('inner tailgate', 'tailgate')] %}{% endif %}{% endfor %}**${label} open{{ ':** ' ~ ns.names | join(', ') if ns.names else '**' }}`;
+}
+
+function openNote(entity, label) {
+  return entity
+    ? { type: "markdown", content: openMarkdown(label, entity), visibility: [{ condition: "state", entity, state: "Open" }] }
+    : null;
+}
+
 function rangeMarkdown(o, f) {
   const attr = (id, a) => `{{ state_attr('${id}', '${a}') }}`;
   const carSoc = f.soc ? `, car ${reading(f.soc, 0, " %")}` : "";
@@ -189,6 +200,8 @@ export function buildView(vehicle) {
   const sections = [
     section("Now", [
       f.soc ? { type: "gauge", entity: f.soc, name: "Battery", min: 0, max: 100, needle: true, severity: { green: 40, yellow: 20, red: 0 } } : null,
+      openNote(f.doorstatus, "Doors"),
+      openNote(f.windowposition, "Windows"),
       tile(f.elveh, "Range"),
       tile(o.charging_state, "Charging"),
       o.charge_end && o.charging_state

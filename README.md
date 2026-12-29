@@ -165,7 +165,7 @@ The integration ships a dashboard that builds itself from your vehicle's entitie
 
 There is one view per vehicle, followed by its [trip log](#trip-log) view. The vehicle's view has these sections:
 
-- **Now:** battery, range, charging state, charging end time (while charging), locks, doors, windows, ignition, warning lights, odometer, last update.
+- **Now:** battery, which doors or windows are open (while any is), range, charging state, charging end time (while charging), locks, doors, windows, ignition, warning lights, odometer, last update.
 - **Location:** map.
 - **Driving:** km per day, week, month and year; consumption; the last trip; trip statistics with consumption by average speed; energy used while parked; days of range; trends.
 - **Range estimate:** car vs model for range and state of charge; range at 100 % now and tomorrow; a table by temperature; calibration status.
