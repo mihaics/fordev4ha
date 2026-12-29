@@ -9,6 +9,7 @@ Pure functions, no Home Assistant dependency.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -30,6 +31,11 @@ MIN_TRIP_KM = 0.5
 MAX_TRIP_HOURS = 12
 MAX_TRIP_SPEED = 160
 SPEED_BOUNDS = (10.0, 130.0)
+# Distance over which the average speed forgets: of older driving, 37 % is left after it.
+SPEED_MEMORY_KM = 100.0
+# Points of charge the model battery may be away from the car's. LFP drift stays within it; more is
+# an error the model has added up since the last full charge.
+MODEL_MAX_GAP = 10.0
 MIN_CYCLE_CHARGED_KWH = 1.0
 MIN_CALIBRATION_GAP_S = 6 * 3600
 MIN_CYCLE_MODEL_KWH = 3.0
@@ -102,10 +108,15 @@ class RangeModelState:
 
 
 def _learn_speed(avg_speed: float, km: float, hours: float | None) -> float:
-    """The average speed after a trip: a fifth of the way to its own, when it tells one."""
+    """The average speed after a trip, when it tells one.
+
+    An average of the time per km, weighted by distance: heating follows time, and a few short
+    trips in town must not set the speed a full battery is driven at.
+    """
     if hours is None or hours < 0.1 or km < 2 or km / hours >= MAX_TRIP_SPEED:
         return avg_speed
-    return _clamp(0.8 * avg_speed + 0.2 * km / hours, SPEED_BOUNDS)
+    kept = math.exp(-km / SPEED_MEMORY_KM)
+    return _clamp(1 / (kept / avg_speed + (1 - kept) * hours / km), SPEED_BOUNDS)
 
 
 @dataclass(frozen=True)
@@ -400,3 +411,16 @@ def model_soc(st: RangeModelState, capacity_kwh: float) -> float | None:
     if st.model_energy is None or capacity_kwh <= 0:
         return None
     return min(max(st.model_energy / capacity_kwh * 100, 0.0), 100.0)
+
+
+def follow_car_soc(st: RangeModelState, car_soc: float | None, capacity_kwh: float) -> RangeModelState:
+    """The model battery at the car's charge, when it is more than MODEL_MAX_GAP points away.
+
+    Between two full charges nothing else corrects it. The cycle's sums stay as they are, so the
+    next calibration does not see the correction.
+    """
+    if st.model_energy is None or car_soc is None or capacity_kwh <= 0:
+        return st
+    if abs(st.model_energy / capacity_kwh * 100 - car_soc) <= MODEL_MAX_GAP:
+        return st
+    return replace(st, model_energy=car_soc / 100 * capacity_kwh)

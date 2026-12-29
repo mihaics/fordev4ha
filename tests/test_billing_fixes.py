@@ -200,7 +200,8 @@ async def test_calibration_report_without_driving_energy(hass, fcq, freezer, has
 async def test_model_soc_difference_is_between_the_shown_values(hass, fcq, hass_storage):
     st = EngineState.new()
     st.soc.last_soc = 5.0
-    st.model = RangeModelState(model_energy=-6.0, odo_accounted=1000)
+    # Below empty, and near enough to the car not to be corrected to it.
+    st.model = RangeModelState(model_energy=-2.0, odo_accounted=1000)
     _store(hass_storage, "below_zero", st.to_dict())
     await fcq.set("soc", "5")
     await async_setup_ford_ev(hass, fcq, entry_id="below_zero")

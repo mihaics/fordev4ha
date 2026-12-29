@@ -63,7 +63,7 @@ async def test_trip_accounted_two_minutes_after_off(hass, fcq, freezer):
     await advance(hass, freezer, 2)
     model = engine_of(entry).state.model
     assert model.cycle_km == pytest.approx(30)
-    assert model.avg_speed == pytest.approx(48.0)
+    assert model.avg_speed == pytest.approx(48.118, abs=1e-3)  # 30 km at 60 km/h, from 45
     assert engine_of(entry).state.pending_trip_end_ts is None
 
 

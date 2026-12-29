@@ -221,6 +221,8 @@ The car reports its position only while it is parked. A trip therefore has a sta
 
 A trip is closed two minutes after the ignition is switched off. A drive whose odometer has not moved by then is first counted as energy used while parked; when the odometer catches up, also after midnight, that energy moves to the trip in the day, week, month and year the drive ended. The odometer can report the rest of the distance later: what it adds before the ignition is on again belongs to the trip, which is corrected. The trip's energy is its state-of-charge drop, net of the regeneration during it, also when the car reports the last value up to 30 minutes after the close. A drive that ends with more charge than it started with, downhill, shows negative energy; a rise of any size while driving is regeneration, not charging.
 
+A stop without a mobile signal, for example in an underground car park, also ends the trip, although the car never reports the ignition off there: when the car sends nothing for 20 minutes or more and covered less than 10 km/h over that time, the trip ends where the silence began and a new one starts with the next update.
+
 A drive while Home Assistant was stopped is logged as a trip of its own when the odometer shows it, with the energy used meanwhile and no start time. If the car was also charged meanwhile, the trip's energy is not known. Distance the odometer adds while nothing was used is the last trip's, reported late.
 
 The map uses [OpenFreeMap](https://openfreemap.org) vector maps: the Liberty style, or Dark with a dark theme. **3D** tilts the map and shows buildings. Another OpenFreeMap style (`liberty`, `bright`, `positron`, `dark`, `fiord`) or a style URL of your own can be set with `map_style` in the card's YAML.
@@ -292,7 +294,7 @@ automation:
 
 ## How the range model works
 
-The car estimates its own range from its own state of charge. On LFP batteries that state of charge is only exact right after a charge to 100 %, and it drifts in between, and the range estimate drifts with it. This integration keeps a second estimate that does not depend on the car's state of charge.
+The car estimates its own range from its own state of charge. On LFP batteries that state of charge is only exact right after a charge to 100 %, and it drifts in between, and the range estimate drifts with it. This integration keeps a second estimate of its own. It takes the car's state of charge only when the two are more than 10 points apart: LFP drift stays below that, so the difference is then the model's own error, added up since the last full charge.
 
 1. **Energy out.** After every trip, the model charges the trip's energy to a model battery. The trip energy is built from:
    - the distance;

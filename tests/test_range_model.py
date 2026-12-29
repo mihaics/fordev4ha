@@ -43,7 +43,7 @@ def test_trip_valid_duration():
     assert st.cycle_x_drive == pytest.approx(5.52)
     assert st.cycle_x_hvac == pytest.approx(0.96)
     assert st.model_energy == pytest.approx(43.52)
-    assert st.avg_speed == pytest.approx(48.0)
+    assert st.avg_speed == pytest.approx(48.118, abs=1e-3)  # 30 km at 60 km/h, from 45
     assert st.cycle_km == 30
     assert st.odo_accounted == 1030
 

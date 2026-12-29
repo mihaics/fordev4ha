@@ -23,7 +23,7 @@ The range estimate is the distinctive part. On LFP batteries the car's displayed
 
 1. Install through HACS as a custom repository, then add the integration in the UI. It finds the FCQ vehicle on its own.
 2. Reports: distance per day, week and month; energy used and charged; consumption; charging sessions with a log; charging cost.
-3. A range model that is independent of the car's estimate, calibrates at 100 %, accounts for temperature and climate, and keeps what it has learned across restarts.
+3. A range model with its own estimate, corrected by the car's state of charge only when the two are more than 10 points apart, that calibrates at 100 %, accounts for temperature and climate, and keeps what it has learned across restarts.
 4. Built-in notifications, each switchable. Every alert is also exposed as an event entity for users who write their own automations.
 5. A bundled dashboard that builds itself from the vehicle's entities and can be taken over and edited.
 6. Complete README: prerequisites, installation (HACS and manual), configuration, dashboard, notifications, how the range model works, entity reference, troubleshooting.
@@ -202,9 +202,11 @@ predicted kWh/km   = a × drive(1, T) + b × climate(T, sp, on) / max(average sp
 
 **Per trip** (ignition `ON` → `OFF`, accounted 2 min after `OFF`):
 - **Distance:** odometer minus the last accounted odometer. A distance under 0.5 km is skipped. If the odometer is lower than the accounted value, it is resynced and the trip skipped.
+- **Stop without a signal:** no update of the car for 20 min or more with a trip open, at less than 10 km/h over that time, ends the trip where the silence began; with the ignition still on, a new trip starts at the update after it.
+- **Model battery:** after a trip, at a new state of charge while parked, and at startup, set to the car's state of charge when more than 10 points away. The cycle's sums are not touched, so calibration does not see it.
 - **Duration:** from the ignition timestamps. If the start was missed, or the duration is implausible (not between 0 and 12 h, or above 160 km/h average), duration = km ÷ average speed.
 - **Temperature:** the mean of the temperatures at start and end, or the end temperature if the start is not valid.
-- **Average speed:** an exponential average, 0.8 old + 0.2 new, clamped to 10–130 km/h. Updated only from valid trips of at least 0.1 h and 2 km.
+- **Average speed:** an average of the time per km, weighted by distance (older driving fades over 100 km), clamped to 10–130 km/h. Updated only from valid trips of at least 0.1 h and 2 km.
 - **Effects:** the trip energy is subtracted from model energy, and the cycle accumulators grow: x_drive += drive, x_hvac += hours × climate, km += km.
 
 **Charging:** charger increments are added to model energy (capped at capacity) and to the cycle's energy charged, y.

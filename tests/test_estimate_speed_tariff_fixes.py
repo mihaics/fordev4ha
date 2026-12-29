@@ -55,10 +55,10 @@ async def test_distance_reported_late_corrects_the_learned_speed(hass, fcq, free
     await fcq.set("odometer", "1005")  # 5 km at the close
     await fcq.set("ignitionstatus", "OFF")
     await advance(hass, freezer, 121)
-    assert st.model.avg_speed == pytest.approx(0.8 * 45 + 0.2 * 10)
+    assert st.model.avg_speed == pytest.approx(38.439, abs=1e-3)  # 5 km at 10 km/h, from 45
     await fcq.set("odometer", "1030")  # the rest of the 30 km, reported after the close
     # As if all 30 km in 30 min had been there at the close.
-    assert st.model.avg_speed == pytest.approx(0.8 * 45 + 0.2 * 60)
+    assert st.model.avg_speed == pytest.approx(48.118, abs=1e-3)
     assert st.last_trip["km"] == pytest.approx(30.0)
 
 
@@ -144,7 +144,7 @@ def test_late_distance_that_makes_the_trip_implausibly_fast_undoes_its_speed():
     trip = TripInput(odometer_km=1050.0, start_ts=0.0, end_ts=1800.0, start_temp_c=20.0, end_temp_c=20.0,
                      setpoint_c=21.0, climate_on=False)
     st = account_trip(st, trip, 60.0)
-    assert st.avg_speed == pytest.approx(0.8 * 45 + 0.2 * 100)
+    assert st.avg_speed == pytest.approx(57.428, abs=1e-3)  # 50 km at 100 km/h, from 45
     st = extend_trip(st, 1090.0, 20.0, 60.0)  # 90 km in 30 min: not a speed to learn
     assert st.avg_speed == pytest.approx(45.0)
     # A model stored before 0.6.20 has no record of the last trip: the distance only.
