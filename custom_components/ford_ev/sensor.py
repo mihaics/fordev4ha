@@ -33,7 +33,7 @@ from .engine import FordEvConfigEntry, FordEvEngine
 from .entity import FordEvEntity
 from .const import CONF_FUEL_CO2, CONF_GRID_CO2, CONF_SOLAR_POWER_ENTITY
 from .periods import LIFETIME, period_value
-from .trips import BIN_WIDTH_C, WEEK_S, bin_rows, measured_consumption, speed_rows, trip_statistics
+from .trips import BIN_WIDTH_C, WEEK_S, bin_rows, driving_conditions, measured_consumption, speed_rows, trip_statistics
 from .range_model import BY_TEMPERATURE, climate_kw, drive_kwh, model_soc, predicted_kwh_per_km
 from .units import state_km, state_number, state_time
 
@@ -490,7 +490,16 @@ def _trip_attrs(engine: FordEvEngine) -> dict[str, Any]:
     stats = trip_statistics(engine.state.trips)
     if stats["trips"]:
         stats["km_7d"] = round(sum(r["km"] for r in _week_trips(engine)), 1)
-    return {**stats, "by_speed": speed_rows(engine.state.speed_bins)}
+    rows = driving_conditions(engine.state.trips)
+    temp = engine.current_temp_c()
+    model, settings = engine.state.model, engine.state.settings
+    for row in rows:
+        if temp is not None:
+            rate = predicted_kwh_per_km(
+                temp, model.a, model.b, row["speed"], settings.climate_setpoint, settings.climate_on
+            )
+            row["full_range_km"] = round(engine.capacity_kwh / rate) if rate > 0 else None
+    return {**stats, "by_speed": speed_rows(engine.state.speed_bins), "by_condition": rows}
 
 
 def _measured_consumption(engine: FordEvEngine) -> float | None:
@@ -511,7 +520,17 @@ def _charging_power_attrs(engine: FordEvEngine) -> dict[str, Any]:
 
 def _session_attrs(engine: FordEvEngine) -> dict[str, Any]:
     st = engine.state
+    active = max(st.charger_energy - st.session.charger_at_start, 0.0) if st.session else 0.0
+    balance = st.charger_energy - st.past_charger_energy - st.sessions_kwh - active
     return {
+        "session_log": st.session_log,
+        "closed_kwh": round(st.sessions_kwh, 3),
+        "measured_kwh": round(st.sessions_measured_kwh, 3),
+        "estimated_kwh": round(st.sessions_estimated_kwh, 3),
+        "legacy_kwh": round(st.sessions_kwh - st.sessions_measured_kwh - st.sessions_estimated_kwh, 3),
+        "open_kwh": round(active, 3),
+        "manual_kwh": round(st.past_charger_energy, 3),
+        "unattributed_kwh": round(balance, 3),
         "mean_kwh": round(st.sessions_kwh / st.sessions_count, 1) if st.sessions_count else None,
         "mean_start_soc": round(st.sessions_start_soc_sum / st.sessions_start_soc_count)
         if st.sessions_start_soc_count
@@ -991,6 +1010,7 @@ async def async_setup_entry(
 class FordEvSensor(FordEvEntity, SensorEntity):
     """A value computed from the engine."""
 
+    _unrecorded_attributes = frozenset({"session_log"})
     entity_description: FordEvSensorDescription
 
     def __init__(self, engine: FordEvEngine, description: FordEvSensorDescription) -> None:

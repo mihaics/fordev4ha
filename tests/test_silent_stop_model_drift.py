@@ -63,6 +63,7 @@ async def test_a_long_silence_without_distance_splits_the_trip(hass, fcq, freeze
     assert (first["km"], first["min"], first["speed"]) == (60.0, 60, 60)
     assert first["kwh"] == pytest.approx(6.6)  # with what the first update after the stop reports
     assert first["end"] == pytest.approx(parked.timestamp())
+    assert first["stop_gap_s"] == 4 * HOUR
     assert engine_of(entry).state.model.trip_start_ts == pytest.approx(back.timestamp())
     await second_leg(hass, freezer, fcq)
     second = engine_of(entry).trip_log.records[-1]
@@ -95,6 +96,25 @@ async def test_a_drive_without_a_signal_stays_one_trip(hass, fcq, freezer):
     assert engine_of(entry).trip_log.records == []
     await second_leg(hass, freezer, fcq, odometer="1160", soc="23")
     assert [(r["km"], r["min"]) for r in engine_of(entry).trip_log.records] == [(160.0, 150)]
+    record = engine_of(entry).trip_log.records[-1]
+    assert record["gap_s"] >= 1800 and record["drive_s"] is None
+
+
+@pytest.mark.parametrize("offline", [True, False])
+async def test_gap_survives_reload_before_or_after_refresh(hass, fcq, freezer, offline):
+    entry = await async_setup_ford_ev(hass, fcq)
+    await first_leg(hass, freezer, fcq)
+    await advance(hass, freezer, 4 * HOUR)
+    if offline:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    await car_update(fcq, soc="39", odometer="1060")
+    if not offline:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await advance(hass, freezer, SETTLED)
+    [leg] = engine_of(entry).trip_log.records
+    assert leg["stop_gap_s"] == 4 * HOUR and leg["km"] == 60
+    assert engine_of(entry).state.pending_gap is None
 
 
 async def test_a_short_silence_stays_in_the_trip(hass, fcq, freezer):

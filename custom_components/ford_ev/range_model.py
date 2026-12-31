@@ -40,6 +40,7 @@ MIN_CYCLE_CHARGED_KWH = 1.0
 MIN_CALIBRATION_GAP_S = 6 * 3600
 MIN_CYCLE_MODEL_KWH = 3.0
 RATIO_BOUNDS = (0.5, 2.0)
+FULL_WEIGHT_ERROR_PCT = 15.0
 CAPACITY_ESTIMATE_MAX_START_SOC = 80
 CAPACITY_ESTIMATES_KEPT = 5
 
@@ -137,6 +138,7 @@ class CalibrationResult:
     """Outcome of one calibration at 100 %."""
 
     valid: bool
+    fit_weight: float
     ratio: float
     km: float
     charged_kwh: float
@@ -316,13 +318,16 @@ def calibrate(
 
     updates: dict[str, Any] = {}
     a, b = st.a, st.b
+    weight = 0.0
     if valid:
+        # Huber weighting limits the influence of a large pre-fit error on the next cycle.
+        weight = FULL_WEIGHT_ERROR_PCT / max(FULL_WEIGHT_ERROR_PCT, abs(error_pct or 0.0))
         w = PRIOR_WEIGHT
-        s11 = LAMBDA * st.s11 + x1 * x1
-        s12 = LAMBDA * st.s12 + x1 * x2
-        s22 = LAMBDA * st.s22 + x2 * x2
-        s1y = LAMBDA * st.s1y + x1 * y
-        s2y = LAMBDA * st.s2y + x2 * y
+        s11 = LAMBDA * st.s11 + weight * x1 * x1
+        s12 = LAMBDA * st.s12 + weight * x1 * x2
+        s22 = LAMBDA * st.s22 + weight * x2 * x2
+        s1y = LAMBDA * st.s1y + weight * x1 * y
+        s2y = LAMBDA * st.s2y + weight * x2 * y
         a, b = _bounded_fit(s11 + w, s12, s22 + w, s1y + w * st.a0, s2y + w * st.b0)
         updates = {
             "s11": s11, "s12": s12, "s22": s22, "s1y": s1y, "s2y": s2y,
@@ -339,6 +344,7 @@ def calibrate(
 
     result = CalibrationResult(
         valid=valid,
+        fit_weight=weight,
         ratio=ratio,
         km=st.cycle_km,
         charged_kwh=st.cycle_charged,

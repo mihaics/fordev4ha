@@ -72,7 +72,7 @@ from .range_model import (
     seed_drive_factor,
     sync_full,
 )
-from .state import STORAGE_VERSION, ChargingSession, EngineState
+from .state import SESSION_LOG_SIZE, STORAGE_VERSION, ChargingSession, EngineState
 from .trip_log import LATE_POSITION_S, Position, TripLog, build_record, position_of
 from .trips import TRIP_LOG_SIZE, add_to, add_to_bin, below_soc_step, bin_key, speed_key, step_bound
 from .units import state_celsius, state_km, state_soc, to_celsius, weather_celsius
@@ -204,9 +204,6 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         self._refresh_prev: float | None = None
         # The car's own refresh time of the update before its last one.
         self._refresh_before: str | None = None
-        # A long silence with a trip open, until the update after it is complete: its start and end by
-        # the car's refresh times, and the odometer before it; not persisted.
-        self._silence: tuple[float, float, float] | None = None
         self._silence_timer: CALLBACK_TYPE | None = None
         # Amounts owed by the counter step being booked, while no session is open.
         self._owed_now: list[tuple[str, dict[str, float]]] | None = None
@@ -370,7 +367,6 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
                 record["end_ts"] = now_ts
             # A drive closed without distance keeps its own record.
             return
-        records = self.trip_log.records
         st.provisional_trip = {
             "downtime": True,
             "booked": False,
@@ -384,7 +380,7 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             "cost": None,
             "late_kwh": 0.0,
             "late_cost": 0.0,
-            "start_pos": records[-1].get("to") if records else None,
+            "start_pos": self.trip_log.parked_position(st.model.odo_accounted),
             "start_soc": st.soc.last_soc,
             "via": [],
             "end_pos": None,
@@ -818,6 +814,8 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         # Roll first, so distance driven before a missed period boundary stays in that period.
         self._roll()
         self._set_odometer(odometer_km)
+        if self.state.pending_gap and self._silence_timer is None:
+            self._resolve_gap()
         self._reconcile_provisional(odometer_km)
         self._amend_trip_distance(odometer_km)
         if self.state.pending_trip_end_ts is not None and self._trip_end_timer is None:
@@ -1218,7 +1216,8 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             self.capacity_kwh,
         )
         self._log_trip(before, p["odo"], odometer, p["end_ts"], p["end_temp"], kwh, cost,
-                       p["start_pos"], p["start_soc"], p["via"], end_soc, end_pos, p.get("refresh"))
+                       p["start_pos"], p["start_soc"], p["via"], end_soc, end_pos, p.get("refresh"),
+                       p.get("to_confirmed", False), p.get("timing"))
         self._move_pending("prov", self._trip_holder(st.last_trip or {}) if kwh is not None else "parked", 1.0)
         self._follow_car_soc()
         self.notify_listeners()
@@ -2096,8 +2095,9 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             solar_at_end, solar_end = 0.0, ({}, 0.0)
         self._apply_session_fallback(solar_at_end, end_ts, solar_end)
         st.late_estimate = session.fallback_open
-        estimated_kwh = session.fallback_kwh
         kwh = max(st.charger_energy - session.charger_at_start, 0.0)
+        estimated_kwh = min(session.fallback_kwh, kwh)
+        measured_kwh = kwh - estimated_kwh
         cost = st.cost - session.cost_at_start
         price = self.price() if session.home else self.public_price()
         battery_kwh = max(st.soc.energy_added - session.added_at_start, 0.0)
@@ -2129,6 +2129,7 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             "kwh": round(kwh, 3),
             # Part of kwh taken from the state of charge because the charger counter missed it.
             "estimated_kwh": round(estimated_kwh, 3),
+            "measured_kwh": round(measured_kwh, 3),
             # What reached the battery, from the state of charge, and its share of kwh.
             "battery_kwh": round(battery_kwh, 1),
             "efficiency_pct": round(efficiency_pct, 1) if efficiency_pct is not None else None,
@@ -2149,6 +2150,10 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         if kwh > 0:
             st.sessions_count += 1
             st.sessions_kwh += kwh
+            st.sessions_measured_kwh += measured_kwh
+            st.sessions_estimated_kwh += estimated_kwh
+            row = {key: data[key] for key in ("start", "end", "end_seen", "kwh", "measured_kwh", "estimated_kwh")}
+            st.session_log = [*st.session_log, row][-SESSION_LOG_SIZE:]
             st.sessions_dc_kwh += min(session.dc_kwh, kwh)
             if session.start_soc is not None:
                 st.sessions_start_soc_sum += session.start_soc
@@ -2306,6 +2311,7 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             self._leave_last_trip()
             if st.pending_trip_end_ts is not None and st.model.trip_start_ts is not None:
                 # Back on before the trip was closed (a short stop): the same trip goes on.
+                st.trip_pause_s += max(0.0, new_state.last_changed.timestamp() - st.pending_trip_end_ts)
                 if self._trip_end_timer is not None:
                     self._trip_end_timer()
                     self._trip_end_timer = None
@@ -2343,9 +2349,12 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         st.trip_start_unknown = False
         self._move_pending("open", "", 1.0)
         st.trip_regen = st.trip_extra_kwh = st.trip_extra_cost = 0.0
-        st.trip_start_pos = position_of(self.fcq_state("tracker"))
+        st.trip_start_pos = position_of(self.fcq_state("tracker")) or self.trip_log.parked_position(st.model.odo_accounted)
         st.trip_start_soc = self.current_soc()
         st.trip_via = []
+        st.trip_pause_s = st.trip_gap_s = 0.0
+        st.trip_refresh = None
+        st.pending_gap = None
 
     def _on_silence(self, prev: str | None, refresh: str) -> None:
         """An update of the car: after a long silence with a trip open, check whether it stood still.
@@ -2354,15 +2363,21 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         """
         st = self.state
         opened, odometer = st.model.trip_start_ts, st.last_odometer_km
-        before, after = dt_util.parse_datetime(prev or ""), dt_util.parse_datetime(refresh)
-        if opened is None or odometer is None or before is None or after is None:
+        if opened is None:
             return
-        if (after - before).total_seconds() < SILENT_STOP_S:
+        before, after = dt_util.parse_datetime(st.trip_refresh or prev or ""), dt_util.parse_datetime(refresh)
+        if after is None or (before is not None and after.timestamp() <= before.timestamp()):
+            return
+        st.trip_refresh = refresh
+        self.save()
+        if odometer is None or before is None or before.timestamp() < opened:
+            return
+        if after.timestamp() - before.timestamp() < SILENT_STOP_S:
             return
         if dt_util.utcnow().timestamp() - opened <= SAME_UPDATE_S:
             # The trip began with this update: the car was silent before it.
             return
-        self._silence = (before.timestamp(), after.timestamp(), odometer)
+        st.pending_gap = [before.timestamp(), after.timestamp(), odometer]
         if self._silence_timer is not None:
             self._silence_timer()
         self._silence_timer = async_call_later(self.hass, SAME_UPDATE_S, self._on_silence_timer)
@@ -2375,22 +2390,28 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         is that trip's, as after any close; with the ignition on, a new trip runs since that update.
         """
         self._silence_timer = None
-        silence, self._silence = self._silence, None
+        self._resolve_gap()
+
+    def _resolve_gap(self) -> None:
         st = self.state
         odometer = state_km(self.fcq_state("odometer"))
-        if silence is None or st.model.trip_start_ts is None or odometer is None:
+        if not st.pending_gap or st.model.trip_start_ts is None or odometer is None:
             return
-        start, end, odometer_before = silence
-        if odometer - odometer_before >= SILENT_STOP_KMH * (end - start) / 3600:
+        start, end, odometer_before = st.pending_gap
+        st.pending_gap = None
+        if odometer < odometer_before or odometer - odometer_before >= SILENT_STOP_KMH * (end - start) / 3600:
+            st.trip_gap_s += end - start
+            self.save()
             return
-        running = st.pending_trip_end_ts is None
+        running = st.pending_trip_end_ts is None and self._last_valid.get("ignitionstatus") != "OFF"
         if self._trip_end_timer is not None:
             self._trip_end_timer()
             self._trip_end_timer = None
-        self._account_trip(start)
+        self._account_trip(start, stop_gap_s=end - start)
         if running:
             self._leave_last_trip()
             self._open_trip(end)
+            st.trip_refresh = self._last_valid.get("lastrefresh")
             self.save()
 
     @callback
@@ -2399,7 +2420,7 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         if self.state.pending_trip_end_ts is not None:
             self._account_trip(self.state.pending_trip_end_ts)
 
-    def _account_trip(self, end_ts: float) -> None:
+    def _account_trip(self, end_ts: float, stop_gap_s: float = 0.0) -> None:
         """Charge the trip to the model; without an odometer reading it stays pending."""
         st = self.state
         odometer = state_km(self.fcq_state("odometer"))
@@ -2427,12 +2448,14 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             ),
             self.capacity_kwh,
         )
-        self._record_trip(before, odometer, end_ts, temp)
+        self._record_trip(before, odometer, end_ts, temp, stop_gap_s)
         self._follow_car_soc()
         self.notify_listeners()
         self.save()
 
-    def _record_trip(self, before: RangeModelState, odometer: float, end_ts: float, end_temp: float | None) -> None:
+    def _record_trip(
+        self, before: RangeModelState, odometer: float, end_ts: float, end_temp: float | None, stop_gap_s: float
+    ) -> None:
         """Keep the finished trip as a record and add it to its temperature band."""
         st = self.state
         energy_start, cost_start = st.trip_energy_start, st.trip_cost_start
@@ -2446,7 +2469,15 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         start_pos, start_soc, via = st.trip_start_pos, st.trip_start_soc, st.trip_via
         st.trip_start_pos = st.trip_start_soc = None
         st.trip_via = []
-        end_pos, soc_end = position_of(self.fcq_state("tracker")), self.current_soc()
+        tracker = self.fcq_state("tracker")
+        end_pos, soc_end = position_of(tracker), self.current_soc()
+        confirmed = bool(
+            tracker and end_pos and self._last_valid.get("ignitionstatus") == "OFF"
+            and tracker.last_updated.timestamp() >= end_ts
+        )
+        timing = {"gap_s": st.trip_gap_s, "stop_gap_s": stop_gap_s, "pause_s": st.trip_pause_s}
+        st.trip_gap_s = st.trip_pause_s = 0.0
+        st.trip_refresh = st.pending_gap = None
         # The car's last update the trip was closed with: readings in its next one are still the trip's.
         refresh = self._last_valid.get("lastrefresh")
         if km is None or km < MIN_TRIP_KM:
@@ -2476,6 +2507,8 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
                     "start_soc": start_soc,
                     "via": via,
                     "end_pos": end_pos,
+                    "to_confirmed": confirmed,
+                    "timing": timing,
                     "end_soc": soc_end,
                     "setpoint": st.settings.climate_setpoint,
                     "climate_on": st.settings.climate_on,
@@ -2493,7 +2526,7 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             st.regen_kwh += own
             st.regen_cost += value
         self._log_trip(before, before.odo_accounted, odometer, end_ts, end_temp, kwh, cost,
-                       start_pos, start_soc, via, soc_end, end_pos, refresh)
+                       start_pos, start_soc, via, soc_end, end_pos, refresh, confirmed, timing)
         self._move_pending("open", self._trip_holder(st.last_trip or {}), 1.0)
 
     def _log_trip(
@@ -2511,6 +2544,8 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         soc_end: float | None,
         end_pos: Position | None,
         refresh: str | None,
+        confirmed: bool,
+        timing: dict[str, float] | None,
     ) -> None:
         """Record a finished trip: bands, statistics, the last trip, the log and its event.
 
@@ -2522,6 +2557,12 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
         hours = (end_ts - start_ts) / 3600 if start_ts is not None else None
         if hours is not None and not 0 < hours < MAX_TRIP_HOURS:
             start_ts = hours = None
+        durations: dict[str, float | None] = {}
+        if timing:
+            durations = {"gap_s": timing["gap_s"], "stop_gap_s": timing["stop_gap_s"]}
+            durations["drive_s"] = (
+                max(0.0, end_ts - start_ts - timing["pause_s"]) if start_ts is not None and not timing["gap_s"] else None
+            )
         if start_ts is not None and before.trip_start_temp is not None and end_temp is not None:
             temp: float | None = (before.trip_start_temp + end_temp) / 2
         else:
@@ -2549,6 +2590,7 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
                 "speed": round(speed) if speed is not None else None,
                 "temp": round(temp, 1) if temp is not None else None,
                 "pred": round(predicted, 3),
+                **durations,
             },
         ][-TRIP_LOG_SIZE:]
         record: dict[str, Any] = {
@@ -2564,29 +2606,30 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             "bin": band,
             "speed_bin": speed_band,
             "refresh": refresh,
+            **durations,
         }
         self._finish_trip_record(record)
         st.last_trip = record
-        self.trip_log.add(
-            build_record(
-                start_ts=start_ts,
-                end_ts=end_ts,
-                km=km,
-                minutes=record["duration_min"],
-                kwh=kwh,
-                cost=cost,
-                speed=record["avg_speed"],
-                temp=record["temperature"],
-                pred=round(predicted, 3),
-                soc_start=start_soc,
-                soc_end=soc_end,
-                odo_start=odo_start,
-                odo_end=odometer,
-                start_pos=start_pos,
-                via=via,
-                end_pos=end_pos,
-            )
+        logged = build_record(
+            start_ts=start_ts,
+            end_ts=end_ts,
+            km=km,
+            minutes=record["duration_min"],
+            kwh=kwh,
+            cost=cost,
+            speed=record["avg_speed"],
+            temp=record["temperature"],
+            pred=round(predicted, 3),
+            soc_start=start_soc,
+            soc_end=soc_end,
+            odo_start=odo_start,
+            odo_end=odometer,
+            start_pos=start_pos,
+            via=via,
+            end_pos=end_pos,
         )
+        logged.update(durations, to_confirmed=confirmed)
+        self.trip_log.add(logged)
         st.log_amend_end = st.odo_amend_end = end_ts
         self.emit("report", "trip_finished", {k: v for k, v in record.items() if k not in _INTERNAL_TRIP_KEYS})
 
@@ -2641,12 +2684,21 @@ class FordEvEngine(PublicChargesMixin, PricingMixin):
             self.save()
             return
         logged = self.trip_log.find(st.log_amend_end)
-        if logged is not None and logged.get("to") != pos:
+        if logged is not None and (logged.get("to") != pos or not logged.get("to_confirmed")):
             logged["to"] = pos
+            logged["to_confirmed"] = True
             self.trip_log.changed()
 
     def _recover_trip(self) -> None:
         st = self.state
+        refresh = self._last_valid.get("lastrefresh")
+        if st.model.trip_start_ts is not None and st.pending_trip_end_ts is None and refresh and not st.pending_gap:
+            self._on_silence(None, refresh)
+        if st.pending_gap:
+            if self._silence_timer is not None:
+                self._silence_timer()
+                self._silence_timer = None
+            self._resolve_gap()
         if st.pending_trip_end_ts is not None:
             self._account_trip(st.pending_trip_end_ts)
             return

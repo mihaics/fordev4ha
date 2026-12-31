@@ -112,15 +112,48 @@ function chargingMarkdown(o) {
   return `**Last charge:** {{ states('${o.last_charge}') if states('${o.last_charge}') not in ['unknown', 'unavailable'] else 'none yet' }}`;
 }
 
-function tripMarkdown(o) {
-  return `**Last trip:** {{ states('${o.last_trip}') if states('${o.last_trip}') not in ['unknown', 'unavailable'] else 'none yet' }}`;
+export function sessionMarkdown(id) {
+  return `{% set log = state_attr('${id}', 'session_log') or [] %}
+{% set balance = state_attr('${id}', 'unattributed_kwh') %}
+{% if balance is number %}**Closed sessions** · {{ state_attr('${id}', 'closed_kwh') }} kWh
+
+{{ state_attr('${id}', 'measured_kwh') }} measured · {{ state_attr('${id}', 'estimated_kwh') }} estimated at booking{% if state_attr('${id}', 'legacy_kwh') %} · {{ state_attr('${id}', 'legacy_kwh') }} before breakdown{% endif %} (kWh)
+
+Open {{ state_attr('${id}', 'open_kwh') }} · Manual {{ state_attr('${id}', 'manual_kwh') }} · Unattributed {{ balance }} kWh
+{% endif %}{% if log %}
+<details><summary>Energy by session (last {{ log | count }}, kWh)</summary>
+
+| Start | Measured | Estimated | Total |
+|:--|--:|--:|--:|
+{% for r in log | reverse %}| {{ r.start[:10] }} {{ r.start[11:16] }} | {{ r.measured_kwh }} | {{ r.estimated_kwh }} | {{ r.kwh }} |
+{% endfor %}
+</details>
+{% endif %}`;
 }
 
-function tripStatsMarkdown(o) {
+export function tripMarkdown(o) {
+  const id = o.last_trip;
+  return `**Last trip:** {{ states('${id}') if states('${id}') not in ['unknown', 'unavailable'] else 'none yet' }}
+
+{% set elapsed = state_attr('${id}', 'duration_min') %}{% set drive = state_attr('${id}', 'drive_s') %}
+{% if elapsed is number %}{{ elapsed }} min elapsed{% if drive is number %} · ~{{ (drive / 60) | int }} min driving{% endif %}{% endif %}
+{% set gap = state_attr('${id}', 'gap_s') %}{% if gap %}Telemetry gap of {{ (gap / 60) | round | int }} min · Driving time unknown{% endif %}
+{% set stop = state_attr('${id}', 'stop_gap_s') %}{% if stop %}Estimated stop after trip · {{ (stop / 60) | round | int }} min without telemetry{% endif %}`;
+}
+
+export function tripStatsMarkdown(o) {
   const id = o.trips;
   return `${ATTR_MACRO}
 {% if (state_attr('${id}', 'trips') or 0) > 0 %}**Last {{ state_attr('${id}', 'trips') }} trips:** median {{ v('${id}', 'median_km', 1) }} km, longest {{ v('${id}', 'longest_km', 0) }} km, {{ v('${id}', 'short_trip_km_pct', 0) }} % of the km in trips under 10 km.
 {% set err = state_attr('${id}', 'model_error_pct') %}{% if err is number %}**Model on trips of 20 km or more:** {{ '%+.1f' | format(err) }} % ({{ state_attr('${id}', 'model_error_trips') }} trips).
+{% endif %}{% set groups = state_attr('${id}', 'by_condition') or [] %}{% if groups %}
+**Recent driving** · Measured use, model error and projected range at 100% at today's temperature
+
+| Trips | km | kWh/100 km | Error | Range |
+|:--|--:|--:|--:|--:|
+{% for r in groups %}| {{ r.condition | title }} | {{ r.km }} | {{ r.kwh100 }} | {{ '%+.1f%%' | format(r.model_error_pct) if r.model_error_pct is number else '-' }} | {{ r.full_range_km ~ ' km' if r.full_range_km is number else '-' }} |
+{% endfor %}
+Long trips cover 40 km or more. Shorter trips averaging under 30 km/h count as urban, the rest as mixed. Each row covers at least 20 km.
 {% endif %}{% set rows = state_attr('${id}', 'by_speed') or [] %}{% if rows %}
 | Average speed | km | kWh/100 km |
 |--:|--:|--:|
@@ -279,6 +312,7 @@ export function buildView(vehicle) {
         ? { ...tile(o.charging_power, "Charging power"), visibility: [{ condition: "state", entity: o.charging_state, state: "charging" }] }
         : null,
       o.last_charge ? { type: "markdown", content: chargingMarkdown(o) } : null,
+      o.charging_sessions ? { type: "markdown", content: sessionMarkdown(o.charging_sessions) } : null,
       o.last_charge ? { type: "logbook", title: "Charging log", entities: [o.last_charge], hours_to_show: 24 * 30 } : null,
       statistics("Energy charged per month (kWh)", [
         o.charger_energy ? { entity: o.charger_energy, name: "All" } : null,

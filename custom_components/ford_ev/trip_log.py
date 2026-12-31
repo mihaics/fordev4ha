@@ -129,6 +129,9 @@ def record_from_trip(trip: dict[str, Any]) -> Record | None:
     )
     # The list keeps whole minutes: the start time is approximate.
     record["start_approx"] = record["start"] is not None
+    for key in ("drive_s", "gap_s", "stop_gap_s"):
+        if key in trip:
+            record[key] = trip[key]
     return record
 
 
@@ -161,6 +164,15 @@ class TripLog:
         i = bisect.bisect_left(self._ends, end_ts - MATCH_S)
         if i < len(self.records) and abs(self.records[i]["end"] - end_ts) <= MATCH_S:
             return self.records[i]
+        return None
+
+    def parked_position(self, odometer: float | None) -> Position | None:
+        """Only a confirmed endpoint of the immediately preceding drive can supply a start."""
+        if not self.records or odometer is None:
+            return None
+        last = self.records[-1]
+        if last.get("to_confirmed") and last.get("odo_end") == round(odometer, 1) and last.get("to"):
+            return list(last["to"])
         return None
 
     def add(self, record: Record) -> None:

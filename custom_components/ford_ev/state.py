@@ -11,6 +11,7 @@ from .periods import LIFETIME, PeriodSnapshot, PeriodState, add_distance
 from .range_model import RangeModelState
 
 STORAGE_VERSION = 1
+SESSION_LOG_SIZE = 50
 
 
 def _default_notify() -> dict[str, bool]:
@@ -154,6 +155,9 @@ class EngineState:
     # Finished charging sessions that delivered energy.
     sessions_count: int = 0
     sessions_kwh: float = 0.0
+    session_log: list[dict[str, Any]] = field(default_factory=list)
+    sessions_measured_kwh: float = 0.0
+    sessions_estimated_kwh: float = 0.0
     sessions_dc_kwh: float = 0.0
     sessions_start_soc_sum: float = 0.0
     sessions_start_soc_count: int = 0
@@ -176,6 +180,10 @@ class EngineState:
     trip_start_pos: list[float] | None = None
     trip_start_soc: float | None = None
     trip_via: list[list[float]] = field(default_factory=list)
+    trip_pause_s: float = 0.0
+    trip_gap_s: float = 0.0
+    trip_refresh: str | None = None
+    pending_gap: list[float] | None = None
     # End of the last logged trip while a late position may still correct where it ended.
     log_amend_end: float | None = None
     # A drive closed without distance, its energy booked as parked: the odometer may report the
@@ -253,6 +261,7 @@ class EngineState:
         st.trips_no_temp = {str(k): float(v) for k, v in no_temp.items()} if isinstance(no_temp, dict) else None
         st.speed_bins = {str(k): dict(v) for k, v in (data.get("speed_bins") or {}).items()}
         st.trips = [dict(t) for t in data.get("trips") or []]
+        st.session_log = [dict(r) for r in (data.get("session_log") or [])[-SESSION_LOG_SIZE:]]
         st.unpriced = _unpriced(data.get("unpriced"))
         st.public_charges = [
             {**c, "parts": [dict(p) for p in c.get("parts") or []]} for c in data.get("public_charges") or []

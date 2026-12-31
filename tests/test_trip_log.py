@@ -142,6 +142,19 @@ async def test_short_stop_keeps_its_position_whatever_the_order(hass, fcq, freez
     [record] = log_of(entry)
     assert (record["from"], record["via"], record["to"]) == (PA, [PB], PC)
     assert record["km"] == 20
+    assert record["min"] == 16 and record["drive_s"] == pytest.approx(900)
+
+
+async def test_missing_origin_uses_only_confirmed_previous_parked_position(hass, fcq, freezer):
+    entry = await setup_at(hass, fcq)
+    await drive_to(hass, freezer, fcq, 10, "1010", None)
+    log = engine_of(entry).trip_log
+    assert log.parked_position(1010) is None
+    await fcq.set("tracker", "not_home", B)
+    assert log.parked_position(1011) is None
+    await fcq.set("tracker", "unavailable")
+    await drive_to(hass, freezer, fcq, 10, "1020", C)
+    assert log.records[-1]["from"] == PB and log.records[-1]["to"] == PC
 
 
 async def test_late_end_position_corrects_the_trip_until_the_car_moves(hass, fcq, freezer):

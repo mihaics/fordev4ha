@@ -102,6 +102,39 @@ def speed_rows(bins: Bins) -> list[dict[str, Any]]:
     return rows
 
 
+def driving_conditions(trips: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pool whole-percent readings before calculating consumption and signed model error."""
+    groups: dict[str, list[dict[str, Any]]] = {"urban": [], "mixed": [], "long": []}
+    for t in trips:
+        if t.get("kwh") is None or t["km"] <= 0 or t.get("gap_s"):
+            continue
+        seconds = t.get("drive_s")
+        speed = 3600 * t["km"] / seconds if seconds else t.get("speed")
+        if not speed or speed <= 0:
+            continue
+        kind = "long" if t["km"] >= 40 else "urban" if speed < 30 else "mixed"
+        groups[kind].append({**t, "hours": t["km"] / speed})
+    rows = []
+    for kind, group in groups.items():
+        km = sum(t["km"] for t in group)
+        if km < MIN_BIN_KM:
+            continue
+        energy = sum(t["kwh"] for t in group)
+        paired = [t for t in group if t.get("pred") is not None]
+        measured = sum(t["kwh"] for t in paired)
+        predicted = sum(t["pred"] for t in paired)
+        enough = sum(t["km"] for t in paired) >= MIN_BIN_KM and measured > 0
+        rows.append({
+            "condition": kind,
+            "trips": len(group),
+            "km": round(km, 1),
+            "speed": round(km / sum(t["hours"] for t in group), 1),
+            "kwh100": round(100 * energy / km, 1),
+            "model_error_pct": round(100 * (predicted - measured) / measured, 1) if enough else None,
+        })
+    return rows
+
+
 def trip_statistics(trips: list[dict[str, Any]]) -> dict[str, Any]:
     """Figures over the last trips (the last TRIP_LOG_SIZE)."""
     if not trips:

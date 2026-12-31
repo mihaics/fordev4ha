@@ -107,6 +107,15 @@ test("filter matches start or end place", () => {
   assert.ok(!matchesFilter(t, "airport", ZONES));
 });
 
+test("elapsed and estimated driving time have independent coverage and CSV columns", () => {
+  const rows = [trip(1000, 15, 5, { drive_s: 840, stop_gap_s: 2400 }), trip(4000, 60, 55, { gap_s: 1800 }), trip(9000, 10, 4)];
+  const t = totals(rows);
+  assert.deepEqual([t.min, t.minN, t.driveMin, t.driveN], [85, 3, 14, 1]);
+  const lines = toCsv(rows, ZONES).trim().split("\n");
+  assert.match(lines[1], /,840,,2400$/);
+  assert.match(lines[2], /,,1800,$/);
+});
+
 test("totals cover only trips with energy and cost", () => {
   const t = totals([trip(ts(2026, 11, 28, 8), 30, 10), trip(ts(2026, 11, 28, 9), 60, 100, { kwh: null, cost: null })]);
   assert.equal(t.n, 2);

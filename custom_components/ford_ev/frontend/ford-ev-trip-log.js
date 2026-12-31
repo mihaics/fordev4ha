@@ -206,14 +206,18 @@ export function stepBound(step) {
 }
 
 // Sums over the trips. Energy and cost only over the trips that have them, with how many those are.
-// Driving time from each trip's start and end, rounded once: a trip's whole minutes are rounded down.
+// Elapsed time from each trip's start and end, rounded once.
 export function totals(trips) {
-  const t = { n: trips.length, km: 0, min: 0, minN: 0, kwh: 0, kwhN: 0, kwhKm: 0, cost: 0, costN: 0 };
+  const t = { n: trips.length, km: 0, min: 0, minN: 0, driveMin: 0, driveN: 0, kwh: 0, kwhN: 0, kwhKm: 0, cost: 0, costN: 0 };
   for (const trip of trips) {
     t.km += trip.km || 0;
     if (trip.min != null) {
       t.min += trip.start != null && trip.end != null ? (trip.end - trip.start) / 60 : trip.min;
       t.minN++;
+    }
+    if (trip.drive_s != null) {
+      t.driveMin += trip.drive_s / 60;
+      t.driveN++;
     }
     if (trip.kwh != null) {
       t.kwh += trip.kwh;
@@ -227,6 +231,7 @@ export function totals(trips) {
   }
   t.kwh100 = t.kwhKm >= 1 ? (t.kwh / t.kwhKm) * 100 : null;
   t.min = Math.round(t.min);
+  t.driveMin = Math.round(t.driveMin);
   return t;
 }
 
@@ -257,6 +262,7 @@ export function toCsv(trips, zones, unit = "km") {
       "start", "end", "from", "to", "from_lat", "from_lon", "to_lat", "to_lon", `distance_${unit}`, "minutes",
       "kwh", "kwh_per_100km", "cost", "avg_speed_kmh", "temperature_c", "soc_start", "soc_end",
       "odometer_start_km", "odometer_end_km", "rebuilt",
+      "estimated_driving_seconds", "telemetry_gap_seconds", "stop_gap_after_seconds",
     ],
   ];
   for (const t of [...trips].sort((a, b) => a.end - b.end)) {
@@ -265,6 +271,7 @@ export function toCsv(trips, zones, unit = "km") {
       t.from?.[0], t.from?.[1], t.to?.[0], t.to?.[1], (t.km * factor).toFixed(1), t.min,
       t.kwh?.toFixed(2), t.kwh != null && t.km >= 5 ? ((t.kwh / t.km) * 100).toFixed(1) : "",
       t.cost?.toFixed(2), t.speed, t.temp, t.soc_start, t.soc_end, t.odo_start, t.odo_end, t.backfill ? "yes" : "",
+      t.drive_s, t.gap_s, t.stop_gap_s,
     ]);
   }
   return rows.map((r) => r.map(csvField).join(",")).join("\n") + "\n";
@@ -605,7 +612,8 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
 
     _summary(t, { coverage = false } = {}) {
       const parts = [`${t.n} ${t.n === 1 ? "trip" : "trips"}`, this._dist(t.km)];
-      if (t.minN) parts.push(this._duration(t.min));
+      if (t.minN) parts.push(`${this._duration(t.min)} elapsed${t.minN < t.n ? ` (${t.minN}/${t.n})` : ""}`);
+      if (t.driveN) parts.push(`~${this._duration(t.driveMin)} driving${t.driveN < t.n ? ` (${t.driveN}/${t.n})` : ""}`);
       if (t.kwhN) {
         parts.push(`${this._num(t.kwh, 1)} kWh`);
         if (t.kwh100 !== null) parts.push(this._per100(t.kwh, t.kwhKm));
@@ -788,7 +796,10 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       const when = t.start != null ? `${t.start_approx ? "~" : ""}${this._time(t.start)}–${this._time(t.end)}` : `–${this._time(t.end)}`;
       const route = `${escapeHtml(placeLabel(t.from, zones, t.from_addr))} → ${escapeHtml(placeLabel(t.to, zones, t.to_addr))}`;
       const stats = [this._dist(t.km)];
-      if (t.min != null) stats.push(this._duration(t.min));
+      if (t.min != null) stats.push(`${this._duration(t.min)} elapsed`);
+      if (t.drive_s != null) stats.push(`~${this._duration(Math.floor(t.drive_s / 60))} driving`);
+      if (t.gap_s) stats.push(`Telemetry gap ${this._duration(Math.round(t.gap_s / 60))}, driving time unknown`);
+      if (t.stop_gap_s) stats.push(`Estimated stop after trip ${this._duration(Math.round(t.stop_gap_s / 60))} without telemetry`);
       const below = belowStep(t.kwh, this._step);
       if (below) {
         stats.push(`< ${this._num(stepBound(this._step), 1)} kWh`);

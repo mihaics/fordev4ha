@@ -9,7 +9,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.ford_ev.accounting import SocAccountingState, apply_soc_change
 from custom_components.ford_ev.const import DOMAIN
-from custom_components.ford_ev.range_model import RangeModelState, calibrate
+from custom_components.ford_ev.range_model import RangeModelState, _bounded_fit, calibrate
 from custom_components.ford_ev.state import ChargingSession, EngineState
 
 from .conftest import async_setup_ford_ev
@@ -103,10 +103,17 @@ async def test_parked_energy_is_counted_in_the_cycle(hass, fcq, freezer):
 
 
 def test_fit_is_the_best_one_within_the_bounds():
+    assert _bounded_fit(1700, 400, 200, 4100, 1100) == pytest.approx((2.0, 1.5))
+
+
+def test_large_error_still_calibrates_with_less_influence():
     st = RangeModelState(cycle_x_drive=40, cycle_x_hvac=10, cycle_charged=100, cycle_km=250, cycle_deficit=0, model_energy=0)
-    _, r = calibrate(st, 100, 1_000_000, None, None, None)
+    fitted, r = calibrate(st, 100, 1_000_000, None, None, None)
     assert r.valid
-    assert (r.a, r.b) == (pytest.approx(2.0), pytest.approx(1.5))
+    assert r.fit_weight == pytest.approx(0.3)
+    assert r.error_pct == -50 and fitted.model_energy == 100
+    assert (fitted.s11, fitted.s12, fitted.s22, fitted.s1y, fitted.s2y) == pytest.approx((480, 120, 30, 1200, 300))
+    assert 1 < 40 * r.a / 50 + 10 * r.b / 50 < 1.9
 
 
 # ---------------------------------------------------------------------- negative solar savings
@@ -200,6 +207,9 @@ async def test_counter_after_the_full_charge_estimate_is_not_counted_twice(hass,
     await advance(hass, freezer, 121)
     assert got[-1][2]["kwh"] == pytest.approx(30.0)
     assert got[-1][2]["estimated_kwh"] == pytest.approx(30.0)
+    assert st.session_log[-1]["estimated_kwh"] == 30
+    assert st.session_log[-1]["measured_kwh"] == 0
+    assert st.sessions_estimated_kwh == 30
 
 
 async def test_estimate_of_a_session_without_a_counter_gets_its_solar(hass, fcq, freezer):
