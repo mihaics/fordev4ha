@@ -15,6 +15,7 @@ export const MAP_STYLES = ["liberty", "bright", "positron", "dark", "fiord"];
 const STYLE_3D = "liberty";
 const PITCH_3D = 60;
 const KM_PER_MI = 1.609344;
+const DAY_MS = 86400000;
 const LIST_PAGE = 200;
 const START_COLOR = "#43a047";
 const END_COLOR = "#e53935";
@@ -27,7 +28,9 @@ export const MODES = [
   ["all", "All"],
 ];
 
-// ------------------------------------------------------------------ dates, in the browser's time zone
+// ------------------------------------------------------------------ dates
+// A calendar day is a Date at midnight on the browser's clock, of which only the date counts. Instants become
+// days, and days instants, in Home Assistant's time zone (dayOf, dayStart); without one, in the browser's.
 
 export function startOfDay(d) {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -42,6 +45,41 @@ export function dayKey(d) {
 export function parseDayKey(key) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key || "");
   return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+}
+
+const clocks = new Map();
+
+// How far a time zone is ahead of UTC at an instant, in ms.
+function utcOffset(ms, timeZone) {
+  if (!clocks.has(timeZone)) {
+    const fields = { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" };
+    clocks.set(timeZone, new Intl.DateTimeFormat("en-US", { ...fields, hourCycle: "h23", timeZone }));
+  }
+  const p = Object.fromEntries(clocks.get(timeZone).formatToParts(ms).map(({ type, value }) => [type, Number(value)]));
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(ms / 1000) * 1000;
+}
+
+// The calendar day of an instant in ms.
+export function dayOf(ms, timeZone) {
+  const d = new Date(ms + utcOffset(ms, timeZone));
+  return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+// The instant a calendar day starts, in ms.
+export function dayStart(day, timeZone) {
+  const midnight = Date.UTC(day.getFullYear(), day.getMonth(), day.getDate());
+  // The offsets before and after the day: when the clocks change around it, only one may give a time in it.
+  const starts = [midnight - DAY_MS, midnight + DAY_MS].map((ms) => midnight - utcOffset(ms, timeZone));
+  const inDay = starts.filter((ms) => dayKey(dayOf(ms, timeZone)) === dayKey(day));
+  return Math.min(...(inDay.length ? inDay : starts));
+}
+
+// An instant in seconds as ISO 8601 with the time zone's offset.
+function isoTime(ts, timeZone) {
+  const offset = utcOffset(ts * 1000, timeZone);
+  const min = Math.abs(offset) / 60000;
+  const local = new Date(ts * 1000 + offset).toISOString().slice(0, -1);
+  return `${local}${offset < 0 ? "-" : "+"}${pad(Math.floor(min / 60))}:${pad(Math.floor(min % 60))}`;
 }
 
 // [start, end) of the period that contains anchor; both null for "all". firstWeekday: 0 Sunday, 1 Monday.
@@ -66,6 +104,12 @@ export function periodRange(mode, anchor, firstWeekday = 1) {
   }
 }
 
+// The same period as instants in ms.
+function periodTimes(mode, anchor, firstWeekday, timeZone) {
+  const { start, end } = periodRange(mode, anchor, firstWeekday);
+  return { start: start && dayStart(start, timeZone), end: end && dayStart(end, timeZone) };
+}
+
 // Which period a list of trips was fetched for: the mode and the day the period starts.
 export function periodKey(mode, anchor, firstWeekday = 1) {
   const { start } = periodRange(mode, anchor, firstWeekday);
@@ -80,21 +124,21 @@ export function csvFileName(mode, anchor, firstWeekday = 1) {
 
 // The day of the nearest trip before (dir < 0) or after (dir > 0) the period shown; null when there is none.
 // ends: end times of all trips in ms, ascending.
-export function adjacentWithTrips(mode, anchor, dir, ends, firstWeekday = 1) {
-  const { start, end } = periodRange(mode, anchor, firstWeekday);
-  if (!start) return null;
+export function adjacentWithTrips(mode, anchor, dir, ends, firstWeekday = 1, timeZone = undefined) {
+  const { start, end } = periodTimes(mode, anchor, firstWeekday, timeZone);
+  if (start === null) return null;
   let t = null;
   if (dir < 0) {
     for (let i = ends.length - 1; i >= 0; i--) {
-      if (ends[i] < start.getTime()) {
+      if (ends[i] < start) {
         t = ends[i];
         break;
       }
     }
   } else {
-    t = ends.find((e) => e >= end.getTime()) ?? null;
+    t = ends.find((e) => e >= end) ?? null;
   }
-  return t === null ? null : startOfDay(new Date(t));
+  return t === null ? null : dayOf(t, timeZone);
 }
 
 // ------------------------------------------------------------------ places
@@ -236,11 +280,11 @@ export function totals(trips) {
 }
 
 // Days newest first, each with its trips newest first.
-export function groupByDay(trips) {
+export function groupByDay(trips, timeZone) {
   const days = new Map();
   for (const trip of trips) {
     // The day it ended: the time trips are fetched by, and the one every trip has.
-    const key = dayKey(new Date(trip.end * 1000));
+    const key = dayKey(dayOf(trip.end * 1000, timeZone));
     if (!days.has(key)) days.set(key, []);
     days.get(key).push(trip);
   }
@@ -254,9 +298,9 @@ function csvField(value) {
   return /[",\r\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-export function toCsv(trips, zones, unit = "km") {
+export function toCsv(trips, zones, unit = "km", timeZone = undefined) {
   const factor = unit === "mi" ? 1 / KM_PER_MI : 1;
-  const iso = (ts) => (ts == null ? "" : new Date(ts * 1000).toISOString());
+  const iso = (ts) => (ts == null ? "" : isoTime(ts, timeZone));
   const rows = [
     [
       "start", "end", "from", "to", "from_lat", "from_lon", "to_lat", "to_lon", `distance_${unit}`, "minutes",
@@ -373,7 +417,7 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       this.attachShadow({ mode: "open" });
       this._config = {};
       this._mode = "month";
-      this._anchor = startOfDay(new Date());
+      this._anchor = null; // the day shown, or one in the period shown: today once hass is set
       this._filter = "";
       this._trips = [];
       // One point of state of charge in kWh and what it costs, as the integration sent them.
@@ -408,7 +452,10 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
     set hass(hass) {
       const first = !this._hass;
       this._hass = hass;
-      if (first) this._build();
+      if (first) {
+        this._anchor = dayOf(Date.now(), this._timeZone());
+        this._build();
+      }
       if (!this._vehicle) {
         const vehicles = findTripVehicles(hass);
         this._vehicle = this._config.device_id ? vehicles.find((v) => v.deviceId === this._config.device_id) : vehicles[0];
@@ -492,9 +539,9 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
           // Open on the period of the newest trip.
           this._positioned = true;
           const newest = this._ends[this._ends.length - 1];
-          const { end } = periodRange(this._mode, this._anchor, this._firstWeekday());
-          if ((end && newest >= end.getTime()) || !this._hasTrips(this._mode, this._anchor)) {
-            this._anchor = startOfDay(new Date(newest));
+          const { end } = periodTimes(this._mode, this._anchor, this._firstWeekday(), this._timeZone());
+          if ((end !== null && newest >= end) || !this._hasTrips(this._mode, this._anchor)) {
+            this._anchor = dayOf(newest, this._timeZone());
           }
         }
         await this._loadTrips();
@@ -509,11 +556,11 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       const weekday = this._firstWeekday();
       const period = periodKey(this._mode, this._anchor, weekday);
       const file = csvFileName(this._mode, this._anchor, weekday);
-      const { start, end } = periodRange(this._mode, this._anchor, weekday);
+      const { start, end } = periodTimes(this._mode, this._anchor, weekday, this._timeZone());
       const msg = { type: "ford_ev/trips", device_id: this._vehicle.deviceId };
-      if (start) {
-        msg.start = start.getTime() / 1000;
-        msg.end = end.getTime() / 1000;
+      if (start !== null) {
+        msg.start = start / 1000;
+        msg.end = end / 1000;
       }
       const result = await this._hass.callWS(msg);
       if (request !== this._request) return; // a newer period was asked for meanwhile
@@ -531,8 +578,8 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
     }
 
     _hasTrips(mode, anchor) {
-      const { start, end } = periodRange(mode, anchor, this._firstWeekday());
-      return !start || this._ends.some((e) => e >= start.getTime() && e < end.getTime());
+      const { start, end } = periodTimes(mode, anchor, this._firstWeekday(), this._timeZone());
+      return start === null || this._ends.some((e) => e >= start && e < end);
     }
 
     _firstWeekday() {
@@ -554,6 +601,10 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
 
     _lang() {
       return this._hass?.locale?.language || this._hass?.language || undefined;
+    }
+
+    _timeZone() {
+      return this._hass?.config?.time_zone;
     }
 
     _unit() {
@@ -581,9 +632,11 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
     _time(ts) {
       const format = this._hass?.locale?.time_format;
       const hour12 = format === "12" ? true : format === "24" ? false : undefined;
-      return new Intl.DateTimeFormat(this._lang(), { hour: "2-digit", minute: "2-digit", hour12 }).format(new Date(ts * 1000));
+      const opts = { hour: "2-digit", minute: "2-digit", hour12, timeZone: this._timeZone() };
+      return new Intl.DateTimeFormat(this._lang(), opts).format(new Date(ts * 1000));
     }
 
+    // A calendar day, not an instant: no time zone.
     _date(d, opts) {
       return new Intl.DateTimeFormat(this._lang(), opts).format(d);
     }
@@ -695,13 +748,13 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
         this._mode = mode;
         this._go();
       } else if (act === "prev" || act === "next") {
-        const next = adjacentWithTrips(this._mode, this._anchor, act === "prev" ? -1 : 1, this._ends, this._firstWeekday());
+        const next = adjacentWithTrips(this._mode, this._anchor, act === "prev" ? -1 : 1, this._ends, this._firstWeekday(), this._timeZone());
         if (next) {
           this._anchor = next;
           this._go();
         }
       } else if (act === "newest" && this._ends.length) {
-        this._anchor = startOfDay(new Date(this._ends[this._ends.length - 1]));
+        this._anchor = dayOf(this._ends[this._ends.length - 1], this._timeZone());
         if (this._mode === "all") this._mode = "day";
         this._go();
       } else if (act === "3d") {
@@ -747,8 +800,8 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       const next = root.querySelector('[data-act="next"]');
       prev.hidden = next.hidden = all;
       const weekday = this._firstWeekday();
-      prev.disabled = !all && !adjacentWithTrips(this._mode, this._anchor, -1, this._ends, weekday);
-      next.disabled = !all && !adjacentWithTrips(this._mode, this._anchor, 1, this._ends, weekday);
+      prev.disabled = !all && !adjacentWithTrips(this._mode, this._anchor, -1, this._ends, weekday, this._timeZone());
+      next.disabled = !all && !adjacentWithTrips(this._mode, this._anchor, 1, this._ends, weekday, this._timeZone());
       root.querySelector('[data-act="date"]').value = dayKey(this._anchor);
       root.querySelector('[data-act="csv"]').disabled = !this._current() || !this._trips.length;
       const visible = this._visible();
@@ -771,10 +824,11 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
       }
       let shown = 0;
       const html = [];
-      for (const day of groupByDay(visible)) {
+      const thisYear = dayOf(Date.now(), this._timeZone()).getFullYear();
+      for (const day of groupByDay(visible, this._timeZone())) {
         if (shown >= this._limit) break;
         const date = parseDayKey(day.key);
-        const sameYear = date.getFullYear() === new Date().getFullYear();
+        const sameYear = date.getFullYear() === thisYear;
         const title = this._date(date, { weekday: "short", day: "numeric", month: "short", year: sameYear ? undefined : "numeric" });
         html.push(`<div class="day"><div class="dayhead" data-day="${day.key}" title="Show this day">${escapeHtml(title)}<span>${escapeHtml(this._summary(day.totals))}</span></div>`);
         for (const trip of day.trips) {
@@ -982,7 +1036,7 @@ if (typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" 
 
     _downloadCsv() {
       if (!this._current()) return; // the trips of the period shown have not arrived yet
-      const csv = toCsv(this._visible(), this._zones, this._unit());
+      const csv = toCsv(this._visible(), this._zones, this._unit(), this._timeZone());
       const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
       const a = document.createElement("a");
       a.href = url;
